@@ -228,21 +228,25 @@ describe("incomplete foreground tools", () => {
       expect(JSON.stringify(terminal[0])).toContain(text);
       expect(JSON.stringify(updates)).not.toContain("opaque-advice");
       expect(agent.sessions[sessionId].emittedToolCalls.has(advisorId)).toBe(false);
-      expect(agent.sessions[sessionId].dispatchedToolCalls?.has(advisorId)).toBe(false);
+      // The set stays empty when no client tool was ever dispatched.
+      expect(agent.sessions[sessionId].dispatchedToolCalls?.has(advisorId)).not.toBe(true);
       expect(logError).not.toHaveBeenCalled();
     },
   );
 
-  it("fails a dispatched advisor call without a result", async () => {
+  it("ends the turn when an advisor call goes unanswered", async () => {
     const advisorId = "srvtoolu_advisor";
-    const { prompt, updates, agent } = createTestSession(async function* (input) {
+    const { prompt, updates, agent, logError } = createTestSession(async function* (input) {
       yield* echoNextPrompt(input);
       yield advisorStart(advisorId);
       yield advisorToolUse(advisorId);
       yield successfulResultMessage();
     });
 
-    await expect(prompt()).rejects.toMatchObject({ data: { errorKind: "incomplete_tool_call" } });
+    // A server tool runs at Anthropic, never reaches the tool runner, and so
+    // is not dispatched: the turn ends normally and the call closes as one
+    // that never ran (#1486).
+    await expect(prompt()).resolves.toMatchObject({ stopReason: "end_turn" });
     const terminal = updates.filter(
       (update) =>
         update.toolCallId === advisorId &&
@@ -250,8 +254,12 @@ describe("incomplete foreground tools", () => {
     );
     expect(terminal).toHaveLength(1);
     expect(terminal[0]).toMatchObject({ status: "failed" });
+    expect(terminal[0].content[0].content.text).toBe(
+      "Claude stopped this tool call before it ran.",
+    );
     expect(agent.sessions[sessionId].emittedToolCalls.has(advisorId)).toBe(false);
-    expect(agent.sessions[sessionId].dispatchedToolCalls?.has(advisorId)).toBe(false);
+    expect(agent.sessions[sessionId].dispatchedToolCalls?.has(advisorId)).not.toBe(true);
+    expect(logError).not.toHaveBeenCalled();
   });
 
   it("closes an advisor call whose reply Claude Code gave up on once the next reply's first block has reached the client, and ends the turn as usual", async () => {
@@ -1303,14 +1311,17 @@ describe("tool calls of a background subagent that a cancel stops", () => {
     expect(agent.sessions[sessionId].emittedToolCalls.has("bg-child-3")).toBe(false);
   });
 
-  it("lets a subagent that the cancel did not stop ask for permissions after the cancel was reported", async () => {
+  it.each([
+    ["launched", "bg-agent"],
+    ["resumed", "bg-send-message"],
+  ])("lets a %s subagent that a cancel did not stop ask for permissions", async (_, startedBy) => {
     const decisions: unknown[] = [];
     const reported = Promise.withResolvers<void>();
     const { agent, prompt, updates } = createTestSession(async function* (input, agent) {
       yield* echoNextPrompt(input);
       yield toolStart("bg-agent", null, "Agent");
       yield toolUse("bg-agent", null, "Agent", { description: "Work", prompt: "Work" });
-      yield taskStarted("agent-bg", "bg-agent", "general-purpose", true);
+      yield taskStarted("agent-bg", startedBy, "general-purpose", true);
       yield toolResult("bg-agent");
       // v1 holds the turn for the subagent.
       yield successfulResultMessage();
@@ -1322,11 +1333,11 @@ describe("tool calls of a background subagent that a cancel stops", () => {
           signal: new AbortController().signal,
           suggestions: [],
         } as any);
-      // A tool use that streams first, and one that only its complete message holds.
+      // A tool use that only its complete message holds, and one that streams first.
+      yield { ...toolUse("bg-whole", "bg-agent"), agent_id: "agent-bg" };
+      decisions.push(await ask("bg-whole"));
       yield toolStart("bg-streamed", "bg-agent");
       decisions.push(await ask("bg-streamed"));
-      yield toolUse("bg-whole", "bg-agent");
-      decisions.push(await ask("bg-whole"));
       yield { type: "system", subtype: "session_state_changed", state: "idle" };
     });
     const first = prompt();
@@ -1961,7 +1972,9 @@ type SubagentEndReports = "both" | "update only" | "notification only" | "comple
  * result came while they run, so v1 holds the turn for them; with "no turn",
  * Claude Code's own follow-up started them after the turn ended, and that
  * follow-up ended too. After `reported`, the SDK reports how the first
- * subagent ended, and Claude Code's result for its command.
+ * subagent ended, and Claude Code's result for its command. A SendMessage call
+ * resumed the first subagent: its task events name that call, and its messages
+ * name the Agent call that launched it.
  */
 async function* backgroundSubagentsEndMessages(
   input: Pushable<any>,
@@ -1977,10 +1990,15 @@ async function* backgroundSubagentsEndMessages(
   for (const n of [1, 2]) {
     yield toolStart(`bg-agent-${n}`, null, "Agent");
     yield toolUse(`bg-agent-${n}`, null, "Agent", { description: "Work", prompt: "Work" });
-    yield taskStarted(`agent-bg-${n}`, `bg-agent-${n}`, "general-purpose", true);
+    yield taskStarted(
+      `agent-bg-${n}`,
+      n === 1 ? "bg-send-message" : "bg-agent-2",
+      "general-purpose",
+      true,
+    );
     yield toolResult(`bg-agent-${n}`);
     yield toolStart(`bg-child-${n}`, `bg-agent-${n}`);
-    yield toolUse(`bg-child-${n}`, `bg-agent-${n}`);
+    yield { ...toolUse(`bg-child-${n}`, `bg-agent-${n}`), agent_id: `agent-bg-${n}` };
   }
   if (settlement === "held turn") yield successfulResultMessage();
   else {
@@ -2001,7 +2019,7 @@ async function* backgroundSubagentsEndMessages(
     yield {
       ...done,
       subtype: "task_notification",
-      tool_use_id: "bg-agent-1",
+      tool_use_id: "bg-send-message",
       status: "completed",
       summary: "done",
       output_file: "",
@@ -2010,7 +2028,7 @@ async function* backgroundSubagentsEndMessages(
     if (reports !== "notification only") {
       yield { ...done, subtype: "task_updated", patch: { status: "killed" } };
     }
-    if (reports !== "update only") yield taskStopped("agent-bg-1", "bg-agent-1");
+    if (reports !== "update only") yield taskStopped("agent-bg-1", "bg-send-message");
     // Claude Code's result for the command comes after the stop.
     yield interruptedResult("bg-child-1", "bg-agent-1");
   }

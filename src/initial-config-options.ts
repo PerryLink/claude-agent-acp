@@ -1,5 +1,5 @@
 /**
- * The unstable "Session options" RFD, as both cores serve it: `session/options`
+ * The "Session options" RFD, as both cores serve it: `session/options`
  * answers with what a session would start with, and a setup request's
  * `configOptions` set the initial values of the session's config options.
  */
@@ -28,7 +28,7 @@ export function initialConfigOptions<E extends { configId: string }>(
     if (seen.has(configId)) {
       throw RequestError.invalidParams(
         { configId },
-        `\`configOptions\` sets ${configId} more than once. Send one entry for each config option.`,
+        `configOptions sets ${configId} more than once. Send one entry for each config option.`,
       );
     }
     seen.add(configId);

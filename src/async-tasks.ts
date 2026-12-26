@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { ClientCapabilities } from "@agentclientprotocol/sdk/unstable";
 import type { AcpSessionNotification, AsyncTaskState } from "./acp-subagents.js";
 import { AIR_ASYNC_TASKS_CAPABILITY, clientSupportsAirCapability } from "./air-extension.js";
+import { AUTONOMOUS_RESULT_ORIGINS, isAbortedResult } from "./result-end.js";
 import { noticeOrTranscriptUpdate } from "./session-notices.js";
 
 type Publish = (notification: AcpSessionNotification) => Promise<void>;
@@ -15,7 +17,7 @@ type AsyncTask = {
   taskType: string;
   description: string;
   showInTranscript: boolean;
-  /** A Monitor tool call or an SDK `local_monitor` task: published as a monitor the client cannot stop. */
+  /** A Monitor tool call or an SDK `local_monitor` task: published as a monitor. */
   monitor: boolean;
   outputFilePath?: string;
   toolCallId?: string;
@@ -154,6 +156,14 @@ export class AsyncTaskRuntime {
   private readonly outputPathsByToolCall = new Map<string, string[]>();
   /** The task of the autonomous turn that runs now. */
   private autonomousTurn?: AsyncTask;
+  /** The placeholder results of the autonomous turn that runs now, see {@link autonomousTurnPlaceholder}. */
+  private autonomousTurnPlaceholders = 0;
+  /**
+   * Whether a stop interrupted the autonomous turn and its aborted result has
+   * not come yet. Stopping ends the task, so this is the only trace that the
+   * result belongs to that turn, see {@link startedByClaudeCode}.
+   */
+  private interruptedTurnResultOwed = false;
   /** The summary of the last task notification, which usually starts the next autonomous turn. */
   private lastNotificationSummary?: string;
 
@@ -410,6 +420,7 @@ export class AsyncTaskRuntime {
 
   async finishAll(state: Extract<AsyncTaskState, "failed" | "stopped">): Promise<void> {
     this.autonomousTurn = undefined;
+    this.interruptedTurnResultOwed = false;
     const errors: unknown[] = [];
     for (const task of this.tasks.values()) {
       if ((task.announced || task.held) && !task.ignored && !isTerminal(task.state)) {
@@ -426,13 +437,7 @@ export class AsyncTaskRuntime {
 
   canStop(taskId: string): boolean {
     const task = this.tasks.get(taskId);
-    return (
-      task?.announced === true &&
-      !task.monitor &&
-      !task.ignored &&
-      !task.stopping &&
-      !isTerminal(task.state)
-    );
+    return task?.announced === true && !task.ignored && !task.stopping && !isTerminal(task.state);
   }
 
   claimStop(taskId: string): boolean {
@@ -504,6 +509,7 @@ export class AsyncTaskRuntime {
     task.showInTranscript = false;
     this.lastNotificationSummary = undefined;
     this.autonomousTurn = task;
+    this.autonomousTurnPlaceholders = 0;
     await this.announce(task, { withoutToolCall: true });
   }
 
@@ -512,12 +518,68 @@ export class AsyncTaskRuntime {
     return this.autonomousTurn !== undefined;
   }
 
+  /**
+   * The autonomous turn got a result with `num_turns: 0`. Usually the result
+   * of a model call follows and ends the turn. For a notification that needs no
+   * model call, such as the "This conversation is a copy" note of a fork, none
+   * follows, and only an idle ends the turn, see {@link idleEndsAutonomousTurn}.
+   */
+  autonomousTurnPlaceholder(): void {
+    if (this.autonomousTurn) this.autonomousTurnPlaceholders++;
+  }
+
+  /**
+   * Whether an idle ends the cycle that Claude Code started, given how many
+   * trailing idles the results so far owe. An idle that an earlier cycle's
+   * result owes does not. When only placeholder results of this turn owe one,
+   * the turn's own result did not come before the idle and never will. Several
+   * placeholders can share one idle.
+   */
+  idleEndsAutonomousTurn(owedIdles: number): boolean {
+    return owedIdles <= (this.autonomousTurn ? this.autonomousTurnPlaceholders : 0);
+  }
+
   /** Ends the task of the autonomous turn that runs now, if there is one. */
   async autonomousTurnEnded(state: "completed" | "failed"): Promise<void> {
     const task = this.autonomousTurn;
     if (!task) return;
     this.autonomousTurn = undefined;
     await this.finish(task, state, undefined, "event");
+  }
+
+  /** A stop is about to interrupt the autonomous turn: its aborted result is owed. */
+  autonomousTurnInterrupting(): void {
+    this.interruptedTurnResultOwed = true;
+  }
+
+  /** The interrupt failed, so the turn goes on and no aborted result is owed. */
+  autonomousTurnInterruptFailed(): void {
+    this.interruptedTurnResultOwed = false;
+  }
+
+  /**
+   * Whether Claude Code started the work that a result reports: the result has
+   * an autonomous origin, or it is the aborted result that a stop owes. Call it
+   * for every result: the first one after the stop ends the debt, even when
+   * the result has an autonomous origin. A turn that a scheduler fire started
+   * has results with no `origin`, so the origin cannot tell it from a waiting
+   * prompt's result. The first result is the turn's when it is aborted and
+   * names no waiting prompt (`answersPrompt`). A non-aborted result means the
+   * interrupted turn finished without an aborted result, and one that names a
+   * waiting prompt means the turn took the prompt in; neither is the turn's.
+   * This relies on the CLI emitting the interrupted turn's result before the
+   * next turn's, which nothing enforces here.
+   */
+  startedByClaudeCode(
+    result: Extract<SDKMessage, { type: "result" }>,
+    answersPrompt: boolean,
+  ): boolean {
+    const owed = this.interruptedTurnResultOwed;
+    this.interruptedTurnResultOwed = false;
+    return (
+      (result.origin != null && AUTONOMOUS_RESULT_ORIGINS.has(result.origin.kind)) ||
+      (owed && isAbortedResult(result) && !answersPrompt)
+    );
   }
 
   /** Whether the task stands for an autonomous turn, which a stop interrupts. */
@@ -576,6 +638,7 @@ export class AsyncTaskRuntime {
     this.tasks.clear();
     this.outputPathsByToolCall.clear();
     this.autonomousTurn = undefined;
+    this.interruptedTurnResultOwed = false;
     this.lastNotificationSummary = undefined;
   }
 
@@ -706,9 +769,9 @@ export class AsyncTaskRuntime {
    * A task that a `Monitor` tool call started is published as a monitor. The
    * SDK reports it as `local_bash`, so the adapter names it a monitor instead of
    * a shell. It has no transcript card because Monitor streams its output to
-   * the model only, and no Stop because stopping it only ends the agent's wait
-   * (the agent's own TaskStop still works). The tool_use streams before the
-   * tool runs, so the tool name is known when the spawn has the tool call id.
+   * the model only. The client can stop it, as in `/tasks` of Claude Code. The
+   * tool_use streams before the tool runs, so the tool name is known when the
+   * spawn has the tool call id.
    */
   private async announce(
     task: AsyncTask,
@@ -734,7 +797,7 @@ export class AsyncTaskRuntime {
       taskType: task.taskType,
       description: task.description,
       showInTranscript: task.showInTranscript,
-      canStop: !task.monitor,
+      canStop: true,
       ...(task.outputFilePath ? { outputFilePath: task.outputFilePath } : {}),
       ...(task.toolCallId ? { toolCallId: task.toolCallId } : {}),
     });
@@ -876,22 +939,33 @@ function recordPublished(task: AsyncTask, fields: Record<string, unknown>): void
 
 /**
  * Recovers a background Bash task from the structured `backgroundTaskId` of
- * its tool result. The text of a tool result never gives a task id: a
- * foreground command can print any text.
+ * its tool result, or the task of a Monitor. The text of a tool result never
+ * gives a task id: a foreground command can print any text.
  *
- * Claude Code sends no `tool_use_result` with a subagent's Bash results. For
- * those, `startedTaskOf` gives the background `local_bash` task whose
- * `task_started` named the Bash call, which comes before the result.
+ * Claude Code sends no `tool_use_result` with a subagent's Bash results, and a
+ * Monitor's names its task in another field. For those, `startedTaskOf` gives
+ * the background task whose `task_started` named the call, which comes before
+ * the result.
  */
 export function backgroundBashTaskFromToolResult(
   content: unknown,
   toolUseResult: unknown,
   toolUses: Record<string, { name: string; input: unknown }>,
   startedTaskOf?: (toolUseId: string) => string | undefined,
-): (AsyncTaskStarted & { taskId: string; toolCallId: string }) | undefined {
+):
+  | (AsyncTaskStarted & {
+      taskId: string;
+      toolCallId: string;
+      outputFilePath?: string;
+      /** The text of the tool result. */
+      resultText?: string;
+    })
+  | undefined {
   if (!Array.isArray(content)) return undefined;
   const toolResults = content.flatMap(toolResultBlock);
-  const bashResults = toolResults.filter((result) => toolUses[result.toolUseId]?.name === "Bash");
+  const bashResults = toolResults.filter((result) =>
+    ["Bash", "Monitor"].includes(toolUses[result.toolUseId]?.name ?? ""),
+  );
   if (bashResults.length === 0) return undefined;
 
   let backgroundResults = structuredBackgroundResults(toolUseResult, toolUses);
@@ -928,10 +1002,11 @@ export function backgroundBashTaskFromToolResult(
   return {
     taskId,
     taskType: "local_bash",
-    description: nonBlankString(input?.command),
+    description: nonBlankString(toolUse?.name === "Bash" ? input?.command : input?.description),
     isBackgrounded: true,
     outputFilePath: asyncTaskOutputFilePath(match.content, taskId),
     toolCallId: match.toolUseId,
+    resultText: textContent(match.content),
   };
 }
 
@@ -1036,7 +1111,7 @@ const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
  * parse is linear in the text length. A path that is not absolute does not
  * count.
  */
-function taskOutputPaths(text: string): string[] {
+export function taskOutputPaths(text: string): string[] {
   const paths: string[] = [];
   let previousEnd = 0;
   for (const match of text.matchAll(TASK_OUTPUT_SUFFIX)) {

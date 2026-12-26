@@ -1,9 +1,12 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import {
+  closeSync,
+  fstatSync,
+  futimesSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   rmSync,
-  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -34,6 +37,8 @@ import {
   applyTaskCreate,
   applyTaskList,
   applyTaskUpdate,
+  childTaskState,
+  clearTaskState,
   parseTaskCreateOutput,
   parseTaskListOutput,
   taskStateToPlanEntries,
@@ -810,6 +815,21 @@ describe("Bash terminal output", () => {
       expect(update._meta).toBeUndefined();
     });
 
+    it("should lengthen the console fence when the output contains a fence", () => {
+      const toolResult = makeBashResult("```tasks\nnot done\n```\nafter the block\n", "", 0);
+      const update = toolUpdateFromToolResult(toolResult, bashToolUse, false);
+
+      expect(update.content).toEqual([
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: "````console\n```tasks\nnot done\n```\nafter the block\n````",
+          },
+        },
+      ]);
+    });
+
     it("should return no content with _meta when supportsTerminalOutput is true", () => {
       const toolResult = makeBashResult("file1.txt\nfile2.txt", "", 0);
       const update = toolUpdateFromToolResult(toolResult, bashToolUse, true);
@@ -1451,8 +1471,10 @@ describe("Bash terminal output", () => {
 
       const hookUpdates: any[] = [];
       const mockClientWithUpdate = {
-        sessionUpdate: async (notification: any) => {
+        // Never resolves: the hook must not wait for the client to read the update.
+        sessionUpdate: (notification: any) => {
           hookUpdates.push(notification);
+          return new Promise(() => {});
         },
       } as unknown as AcpClient;
 
@@ -2623,6 +2645,74 @@ describe("toolInfoFromToolUse - ReportFindings", () => {
   });
 });
 
+describe("toolUpdateFromToolResult - ReportFindings", () => {
+  it("keeps the findings list instead of the acknowledgement text", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_result",
+      input: {
+        findings: [
+          {
+            file: "src/foo.ts",
+            line: 42,
+            summary: "Off-by-one in loop bound",
+            failure_scenario: "Empty array → index out of bounds crash",
+          },
+          {
+            file: "src/bar.ts",
+            summary: "Unhandled promise rejection",
+            failure_scenario: "Network failure → unhandled rejection",
+          },
+        ],
+      },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_result",
+      content: "2 findings reported.",
+    };
+
+    const update = toolUpdateFromToolResult(toolResult, toolUse, false);
+
+    expect(update.content).toEqual([
+      {
+        type: "content",
+        content: { type: "text", text: "**src/foo.ts:42** — Off-by-one in loop bound" },
+      },
+      {
+        type: "content",
+        content: { type: "text", text: "**src/bar.ts** — Unhandled promise rejection" },
+      },
+    ]);
+  });
+
+  it("carries no content when there are no findings to keep", () => {
+    const toolUse = {
+      name: "ReportFindings",
+      id: "toolu_findings_empty",
+      input: { findings: [] },
+    };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_empty",
+      content: "0 findings reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
+  });
+
+  it("does not throw when the input is undefined", () => {
+    const toolUse = { name: "ReportFindings", id: "toolu_findings_undef_result", input: undefined };
+    const toolResult: ToolResultBlockParam = {
+      type: "tool_result",
+      tool_use_id: "toolu_findings_undef_result",
+      content: "0 findings reported.",
+    };
+
+    expect(toolUpdateFromToolResult(toolResult, toolUse, false)).toEqual({});
+  });
+});
+
 describe("planEntries - undefined input regression", () => {
   it("should return empty array when input is undefined", () => {
     expect(planEntries(undefined)).toEqual([]);
@@ -2960,6 +3050,32 @@ describe("applyTaskCreate / applyTaskUpdate", () => {
         },
       ],
     ]);
+  });
+
+  it("gives a child's list only its own tasks from TaskList, and the root's those of no child", () => {
+    const root: TaskState = new Map([["1", { subject: "Delegate", status: "pending" }]]);
+    const child = childTaskState(root);
+    child.set("2", { subject: "List files", status: "pending" });
+    // Claude Code's one list for all the agents of the session.
+    const output = parseTaskListOutput(
+      "#1 [in_progress] Delegate\n#2 [completed] List files\n#3 [pending] Restored",
+    )!;
+
+    applyTaskList(root, output);
+    applyTaskList(child, output);
+
+    expect(taskStateToPlanEntries(root).map((entry) => entry.content)).toEqual([
+      "Delegate",
+      "Restored",
+    ]);
+    expect(taskStateToPlanEntries(child)).toEqual([
+      { content: "List files", status: "completed", priority: "medium" },
+    ]);
+
+    // A new conversation numbers its tasks from 1 again.
+    clearTaskState(root);
+    applyTaskList(root, parseTaskListOutput("#2 [pending] Next")!);
+    expect([...root.keys()]).toEqual(["2"]);
   });
 
   it("finds a TaskList snapshot after an unrelated JSON block", () => {
@@ -3677,6 +3793,54 @@ describe("Agent/Task tool_result rendering from tool_use_result", () => {
 
     expect(update.content).toEqual([
       { type: "content", content: { type: "text", text: PARTIAL_LABEL } },
+    ]);
+  });
+
+  const TOOLS_USED = "<tools-used-before-summary>Bash, Read</tools-used-before-summary>";
+
+  it.each([
+    [
+      "drops the tools-used line above the frame",
+      `  ${TOOLS_USED}\n  \n${HANDBACK_HEADER}\n  The report.${TRAILER}`,
+      "The report.",
+    ],
+    [
+      "drops the tools-used line below the maxTurns note",
+      `  ${PARTIAL_NOTE}\n  \n  ${TOOLS_USED}\n  \n${HANDBACK_HEADER}\n  The report.${TRAILER}`,
+      `${PARTIAL_LABEL}\n\nThe report.`,
+    ],
+    [
+      // CLI 2.1.327 has the two notes in this order.
+      "drops the tools-used line above a maxTurns note without a report",
+      `  ${TOOLS_USED}\n  \n  ${PARTIAL_NOTE}\n  ${TRAILER}`,
+      PARTIAL_LABEL,
+    ],
+    [
+      "keeps a tools-used line that the report quotes",
+      `${HANDBACK_HEADER}\n  ${TOOLS_USED}\n  \n  The report.${TRAILER}`,
+      `${TOOLS_USED}\n\nThe report.`,
+    ],
+  ])("%s", (_, content, text) => {
+    const result = { type: "tool_result" as const, tool_use_id: "toolu_agent", content };
+
+    expect(toolUpdateFromToolResult(result, agentToolUse, false).content).toEqual([
+      { type: "content", content: { type: "text", text } },
+    ]);
+  });
+
+  it("drops the tools-used block that CLI 2.1.327 puts first in the structured lane", () => {
+    const update = toolUpdateFromToolResult(rawResult, agentToolUse, false, {
+      ...structured,
+      content: [
+        { type: "text", text: `${TOOLS_USED}\n` },
+        { type: "text", text: `${PARTIAL_NOTE}\n` },
+        { type: "text", text: "The partial report." },
+      ],
+    });
+
+    expect(update.content).toEqual([
+      { type: "content", content: { type: "text", text: PARTIAL_LABEL } },
+      { type: "content", content: { type: "text", text: "The partial report." } },
     ]);
   });
 
@@ -4853,6 +5017,17 @@ describe("Skill tool rendering", () => {
       expect(skillMeta("reviewer:audit", root).path).toBe(file);
     });
 
+    it("does not resolve a scoped name to an unscoped skill with the same trailing name", () => {
+      const file = writeSkill(".claude/skills/foo");
+      expect(skillMeta("plugin:foo", root).path).toBeUndefined();
+      expect(skillMeta("foo", root).path).toBe(file);
+    });
+
+    it("does not resolve a scoped name to an unscoped skill declaring the trailing name", () => {
+      writeSkill(".agents/skills/other", "foo");
+      expect(skillMeta("plugin:foo", root).path).toBeUndefined();
+    });
+
     it("omits the path when no known layout holds the skill", () => {
       const meta = skillMeta("nonexistent", root);
       expect(meta).toEqual({ name: "nonexistent" });
@@ -4920,16 +5095,21 @@ describe("Skill tool rendering", () => {
 
     it("picks up a rewrite that restored the modification time of the file", () => {
       const file = writeSkill(".claude/skills/commits", "commits");
-      const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
-      utimesSync(file, stamp, stamp);
-      const before = statSync(file).mtimeMs;
-      expect(skillMeta("renamed", root).path).toBeUndefined();
-      // The rename keeps the length of the file, so only the inode change time tells the two apart.
-      writeFileSync(file, "---\nname: renamed\n---\n# skill\n");
-      // `git checkout`, `cp -p`, and a filesystem of one-second time resolution all leave the same trace.
-      utimesSync(file, stamp, stamp);
-      expect(statSync(file).mtimeMs).toBe(before);
-      expect(skillMeta("renamed", root).path).toBe(file);
+      const fd = openSync(file, "r+");
+      try {
+        const stamp = new Date(Math.floor(Date.now() / 1000) * 1000);
+        futimesSync(fd, stamp, stamp);
+        const { mtimeMs, size } = fstatSync(fd);
+        expect(skillMeta("renamed", root).path).toBeUndefined();
+
+        // With the same size and mtime, only ctime can invalidate the cached name.
+        writeFileSync(fd, "---\nname: renamed\n---\n# skill\n");
+        futimesSync(fd, stamp, stamp);
+        expect(fstatSync(fd)).toMatchObject({ mtimeMs, size });
+        expect(skillMeta("renamed", root).path).toBe(file);
+      } finally {
+        closeSync(fd);
+      }
     });
 
     it("resolves a user-level skill by its declared name", () => {
@@ -4979,6 +5159,25 @@ describe("Skill tool rendering", () => {
       const added = writeSkill(".claude/skills/later", "second");
       expect(resolveSkillPath("second", root, scans)).toBeUndefined();
       expect(resolveSkillPath("second", root)).toBe(added);
+    });
+
+    // The marketplaces listing is loop-invariant for one pass, so it is
+    // listed once for the whole pass rather than once per scoped command.
+    it("lists the marketplaces once for the whole resolution pass", () => {
+      const scans: SkillScanCache = new Map();
+      writeSkill(".claude/plugins/marketplaces/official/plugins/reviewer/skills/auditor", "audit");
+      expect(resolveSkillPath("reviewer:audit", root, scans)).toBe(
+        path.join(
+          root,
+          ".claude/plugins/marketplaces/official/plugins/reviewer/skills/auditor/SKILL.md",
+        ),
+      );
+      const added = writeSkill(
+        ".claude/plugins/marketplaces/other/plugins/helper/skills/fixer",
+        "fix",
+      );
+      expect(resolveSkillPath("helper:fix", root, scans)).toBeUndefined();
+      expect(resolveSkillPath("helper:fix", root)).toBe(added);
     });
 
     describe("frontmatter", () => {

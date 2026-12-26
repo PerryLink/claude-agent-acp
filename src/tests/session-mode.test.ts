@@ -153,6 +153,79 @@ describe("session mode", () => {
     );
   });
 
+  it.each([
+    {
+      name: "records the mode that Claude Code names, not the one asked for",
+      // What Claude Code 2.1.333 answers, with another mode than the request's.
+      answer: { mode: "auto" },
+      inEffect: "auto",
+    },
+    { name: "keeps the mode asked for when Claude Code names none", answer: undefined },
+    {
+      name: "keeps the mode asked for when the session does not offer the named one",
+      answer: { mode: "bypassPermissions" },
+    },
+  ])("$name", async ({ answer, inEffect = "acceptEdits" }) => {
+    const session = createSession();
+    vi.mocked(session.query.setPermissionMode).mockResolvedValue(answer as never);
+    const updates: SessionNotification[] = [];
+    const { manager, updateConfigOption } = createManager(session, updates);
+
+    await manager.setSessionMode({ sessionId: SESSION_ID, modeId: "acceptEdits" });
+
+    expect(session.query.setPermissionMode).toHaveBeenCalledExactlyOnceWith("acceptEdits");
+    expect(updateConfigOption).toHaveBeenCalledWith(SESSION_ID, "mode", inEffect);
+    // The client hears of a mode other than the one it set.
+    expect(updates).toEqual(
+      inEffect === "acceptEdits"
+        ? []
+        : [
+            {
+              sessionId: SESSION_ID,
+              update: { sessionUpdate: "current_mode_update", currentModeId: inEffect },
+            },
+          ],
+    );
+  });
+
+  it.each([
+    {
+      name: "records a mode that Claude Code reports, and tells the client",
+      reported: "plan",
+      recorded: "plan",
+    },
+    { name: "changes nothing for a report of the recorded mode", reported: "default" },
+    {
+      name: "logs a reported mode that the session does not offer, and keeps the recorded one",
+      reported: "dontAsk",
+      logged: true,
+    },
+    {
+      name: "changes nothing for a report from a query that the session no longer runs on",
+      reported: "plan",
+      fromFormerQuery: true,
+    },
+  ] as const)("$name", async ({ reported, recorded, logged = false, fromFormerQuery = false }) => {
+    const session = createSession();
+    const updates: SessionNotification[] = [];
+    const { manager, notifications, updateConfigOption } = createManager(session, updates);
+
+    await manager.modeReported(SESSION_ID, fromFormerQuery ? createSession() : session, reported);
+
+    expect(updates).toEqual(
+      recorded
+        ? [
+            {
+              sessionId: SESSION_ID,
+              update: { sessionUpdate: "current_mode_update", currentModeId: recorded },
+            },
+          ]
+        : [],
+    );
+    expect(updateConfigOption.mock.calls).toEqual(recorded ? [[SESSION_ID, "mode", recorded]] : []);
+    expect(notifications.logError).toHaveBeenCalledTimes(logged ? 1 : 0);
+  });
+
   it("rejects missing and closed sessions", async () => {
     await expect(
       createManager(undefined).manager.setSessionMode({ sessionId: SESSION_ID, modeId: "plan" }),
@@ -298,7 +371,7 @@ describe("resolveInitialPermissionMode", () => {
     expect(initialMode({ defaultMode: "plan" }, logger(), true)).toBe("plan");
   });
 
-  it.each(["default", "acceptEdits", "plan", "auto", "bypassPermissions"])(
+  it.each(["default", "acceptEdits", "plan", "auto"])(
     "continues in the supported restored mode %s instead of defaultMode",
     (resumed) => {
       expect(initialMode({ resumed, defaultMode: "dontAsk" }, logger(), true)).toBe(resumed);
@@ -308,26 +381,21 @@ describe("resolveInitialPermissionMode", () => {
   it("lets an explicit mode win over the resumed transcript", () => {
     expect(
       initialMode(
-        { explicit: "acceptEdits", resumed: "bypassPermissions", defaultMode: "plan" },
+        { explicit: "acceptEdits", resumed: "auto", defaultMode: "plan" },
         logger(),
         true,
       ),
     ).toBe("acceptEdits");
   });
 
-  it("falls back to defaultMode when bypass is not available now", () => {
-    const log = logger();
-    expect(initialMode({ resumed: "bypassPermissions", defaultMode: "plan" }, log, false)).toBe(
-      "plan",
-    );
-    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('"bypassPermissions"'));
-  });
-
-  it.each(["warp", "dontAsk"])("falls back to defaultMode for resumed mode %s", (resumed) => {
-    expect(initialMode({ resumed, defaultMode: "acceptEdits" }, logger(), true)).toBe(
-      "acceptEdits",
-    );
-  });
+  it.each(["warp", "dontAsk", "bypassPermissions"])(
+    "falls back to defaultMode for resumed mode %s",
+    (resumed) => {
+      expect(initialMode({ resumed, defaultMode: "acceptEdits" }, logger(), true)).toBe(
+        "acceptEdits",
+      );
+    },
+  );
 
   it.each([
     { defaultMode: "plan", allowBypass: true, expected: "plan" },

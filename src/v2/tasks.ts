@@ -18,6 +18,14 @@
  *   wait for it. A child that ends before it is announced stays unexposed.
  *   Each run of it is the child's foreground work: `running` from its start
  *   to its end, on its stream and mirrored on the parent's `subagent_update`.
+ * - A forked skill (`context: fork`, such as `/code-review`) runs as a
+ *   subagent that no Agent or Task call launched. One that Claude called
+ *   with the Skill tool is announced on the session that made the call, which
+ *   stays shown. One that the user typed has no call: it is announced on the
+ *   root, and its messages name it by `agent_id` only, under an id that no
+ *   call has (`forked-command-code-review`). Claude Code (2.1.328) holds
+ *   those until after the task's end, so the child's end waits for them (see
+ *   {@link SessionTasks.taskEnded}).
  * - The parent is not shown the Agent call of an announced child: the call's
  *   prompt is the parent's outgoing `session_message` and the child's
  *   incoming one, and a foreground child's answer is its reply to the parent.
@@ -28,16 +36,21 @@
  *   ones that it waits on: their requests block it (`requires_action`), and
  *   a cancel of it withdraws them. A subagent in the background is listed in
  *   its parent's `background` while it works.
- * - A command that went to the background is its display terminal, kept
- *   running from its Bash result until its task ends, with its output read
- *   from the file Claude Code writes it to.
- * - A task that a tool call started, such as a `Monitor` or `Workflow` call,
- *   is that tool call, kept `in_progress` (or `paused`) until the task ends.
- *   A workflow's `task_progress` shows on its call (`workflowCard`).
- * - Any other background task, such as one that a hook started or one that
- *   started after its tool call returned, gets a tool call that the adapter
- *   starts for it (`task_<taskId>`), as v2 lists background work only by an
- *   entity the client knows.
+ * - A command that went to the background, or that a `Monitor` call watches,
+ *   is its display terminal, kept running from its tool result until its task
+ *   ends, with its output read from the file Claude Code writes it to. A
+ *   Monitor's file is known only at its end: until then `get_task_output`
+ *   reads the output.
+ * - A task without a process that a tool call started, such as a `Workflow`
+ *   call or a `Monitor` call that watches a WebSocket, is that tool call, kept
+ *   `in_progress` (or `paused`) until the task ends. A workflow's
+ *   `task_progress` shows on its call (`workflowCard`).
+ * - Any other background task, such as one that a hook started, gets a tool
+ *   call that the adapter starts for it (`task_<taskId>`), as v2 lists
+ *   background work only by an entity the client knows. A Workflow call, or a
+ *   call whose `task_started` came before its result, stays its task's entity
+ *   also when the task joins the live set after the result (see `toolResults`
+ *   and `levelChanged`).
  *
  * Claude Code's interrupt spares background tasks (`perTaskStopAffordance`),
  * so `session/cancel` leaves listed work running, as v2 asks. A session
@@ -66,8 +79,11 @@ import {
 } from "../background-output.js";
 import {
   childModelOption,
+  endsMessageWait,
+  endWaitsForMessages,
   HANDBACK_TOOL,
   handbackMessage,
+  handbackReportText,
   isNativeSubagentControlTool,
   launchReply,
   linkedSessionMessages,
@@ -87,7 +103,6 @@ import {
 import { subagentLineage } from "../subagent-history.js";
 import {
   streamedTerminals,
-  withRunningTerminal,
   withRunningToolCall,
   withStreamedTerminal,
 } from "../tool-calls/background.js";
@@ -95,9 +110,12 @@ import { ClientCapabilities } from "../tool-calls/client-capabilities.js";
 import { AcpToolCallRenderer } from "../tool-calls/renderer.js";
 import type { BackgroundItem, V2Background, WorkStateName } from "./background.js";
 import type { V2UpdateTranslator } from "./update-translator.js";
+import type { TokenUsageReports } from "../token-usage.js";
 import { type WorkflowCardProgress, workflowCard, workflowSnapshot } from "../workflow-progress.js";
+import { childTaskState } from "../tools.js";
 import { ChildConfigurations } from "./child-config.js";
 import { SessionOutput } from "./stream.js";
+import { REPLAY_COMPLETE } from "./setup.js";
 import { SubagentReplay } from "./subagent-replay.js";
 
 /** What the tasks need of their root session. */
@@ -107,6 +125,7 @@ export interface TaskHost {
   readonly logger: Logger;
   readonly translator: V2UpdateTranslator;
   readonly background: V2Background;
+  readonly tokenUsage: TokenUsageReports;
   /**
    * Whether the session reports its background work: only when Claude Code's
    * interrupt spares background tasks (`perTaskStopAffordance`).
@@ -116,7 +135,7 @@ export interface TaskHost {
   send(notification: v2.UpdateSessionNotification): void;
   /** The root session's foreground state now. */
   rootState(): WorkStateName;
-  /** A subagent's open requests changed, which can block the root's foreground work. */
+  /** Task work or requests changed, which can affect foreground state and restart admission. */
   foregroundRequestsChanged(): void;
   /** The entries of the root session's `model` option, for a child's `model`. */
   models(): SubagentModels;
@@ -129,6 +148,9 @@ export interface TaskHost {
    */
   taskOutput(): ((taskId: string) => Promise<TaskOutput>) | undefined;
 }
+
+/** The work that waits for an input request. */
+export type RequestContext = { type: "session" } | { type: "tool_call"; toolCallId: string };
 
 /** Where a permission request or elicitation goes: the root session or a child. */
 export interface RequestTarget {
@@ -149,7 +171,11 @@ export interface RequestTarget {
    * settles. Its signal aborts with `signal`, or when a cancel or close
    * withdraws the target's requests.
    */
-  openRequest<T>(signal: AbortSignal, send: (signal: AbortSignal) => Promise<T>): Promise<T>;
+  openRequest<T>(
+    signal: AbortSignal,
+    send: (signal: AbortSignal) => Promise<T>,
+    context?: RequestContext,
+  ): Promise<T>;
 }
 
 type ChildState = "idle" | "running" | "requires_action" | "unknown";
@@ -165,8 +191,6 @@ type Launch = {
   /** The output of the session that made the call. */
   output: SessionOutput;
   identity: SubagentIdentity | undefined;
-  /** Whether the call ran its child in the background (`run_in_background`). */
-  background: boolean;
   /** The call's first report, for the call of a child that is never exposed. */
   initial: AcpSessionNotification | undefined;
   /** Whether the call reached its final status. */
@@ -193,6 +217,8 @@ type Child = {
   awaitedParent: string | undefined;
   /** Its messages that came before its announcement. */
   pending: SDKMessage[];
+  /** Whether a message of it came. */
+  heard: boolean;
   title: string | undefined;
   description: string | undefined;
   /** Whether a run of it is going on: its foreground work. */
@@ -221,6 +247,9 @@ type Child = {
   stopped: Set<string>;
 };
 
+/** How a task ended. */
+type EndStatus = "completed" | "failed" | "stopped";
+
 type ToolResultBlock = { type: "tool_result"; tool_use_id: string; is_error?: boolean };
 
 type ToolCallUpdate = Extract<
@@ -243,6 +272,14 @@ type StartedTask = { toolUseId?: string; parentTaskId?: string; taskType?: strin
 /** The tools whose structured result names the task that the call started. */
 const TASK_TOOLS = new Set(["Monitor", "Workflow"]);
 
+/**
+ * Whether the call that started a task of the type `taskType` is its entity in
+ * the list: a subagent is its session, and a command its display terminal.
+ */
+function keepsTaskCall(taskType: string | undefined): boolean {
+  return taskType !== "local_agent" && taskType !== "local_bash";
+}
+
 /** The most messages that wait for the announcement of one child. */
 const MAX_PENDING_MESSAGES = 256;
 
@@ -264,6 +301,11 @@ export class SessionTasks {
   private readonly pendingByLaunch = new Map<string, SDKMessage[]>();
   /** The live subagent tasks, by agent id, announced or not. */
   private readonly agents = new Map<string, AgentTask>();
+  /**
+   * The ends of the runs that wait for their messages (see {@link taskEnded}),
+   * by agent id.
+   */
+  private readonly heldEnds = new Map<string, IdleOutcome>();
   /** The open permission requests of each subagent, by agent id. */
   private readonly agentRequests = new Map<string, Set<AbortController>>();
   /** The subagents whose runs a cancel stops, by agent id, until their runs end. */
@@ -289,7 +331,7 @@ export class SessionTasks {
     {
       toolCallId: string;
       output: SessionOutput;
-      tail?: BackgroundOutputTail;
+      tail?: BackgroundOutputTail | TaskOutputPoll;
       ending?: boolean;
       /** Whether Claude Code's live background task set held its task. */
       leveled?: boolean;
@@ -314,10 +356,20 @@ export class SessionTasks {
       toolUse?: { name: string; input: unknown };
       title?: string;
       paused: boolean;
+      /** The level did not name the call's task yet: the task can join it later. */
+      unleveled?: boolean;
     }
   >();
   /** The tool calls that returned: their tasks no longer hold their work. */
   private readonly returned = new Set<string>();
+  /**
+   * The tasks that already ended, by task id. A task can end before the call
+   * that started it returns: remembering the end keeps that call from being
+   * kept in progress for a task no later level can name.
+   */
+  private readonly endedTasks = new Set<string>();
+  /** The output files of the background tasks that ended, by tool call id. */
+  private readonly outputFiles = new Map<string, string>();
   /** What a subagent's hooks reported before the child was announced, by agent id. */
   private readonly startedHooks = new Map<string, { cwd?: string; agentType?: string }>();
   /** The children's configurations (see `child-config.ts`). */
@@ -351,8 +403,8 @@ export class SessionTasks {
    * until the call's final update.
    */
   private readonly targetByToolCall = new Map<string, string>();
-  /** The restore of a subagent from the session's history, while it reads it (see {@link restore}). */
-  private restoring: Promise<void> | undefined;
+  /** What {@link handle} still does with its message (see {@link handled}). */
+  private handling: Promise<void> | undefined;
 
   constructor(
     private readonly host: TaskHost,
@@ -378,6 +430,7 @@ export class SessionTasks {
    * was a child's, which then goes to the child's stream only.
    */
   handle(message: SDKMessage): boolean {
+    this.releaseHeldEnds(message);
     switch (message.type) {
       case "system":
         switch (message.subtype) {
@@ -410,13 +463,15 @@ export class SessionTasks {
   }
 
   /**
-   * The restore of a subagent that {@link handle} started, once: the session
-   * handles its next message after it, so the child's traffic finds it.
+   * The rest of what {@link handle} started, once: the restore of a subagent
+   * from the history, or the end of one, whose model calls are read first. The
+   * session handles its next message after it, so the child's traffic finds
+   * the child, and the root's idle comes after the calls.
    */
-  restored(): Promise<void> | undefined {
-    const restoring = this.restoring;
-    this.restoring = undefined;
-    return restoring;
+  handled(): Promise<void> | undefined {
+    const handling = this.handling;
+    this.handling = undefined;
+    return handling;
   }
 
   /**
@@ -459,6 +514,7 @@ export class SessionTasks {
     // Before the result's own updates: a SendMessage call whose message
     // reached its child is that message.
     this.sendMessageResumed(message, results, toolUses);
+    this.handbackResult(output, message, results);
 
     const command = backgroundBashTaskFromToolResult(
       content,
@@ -469,7 +525,8 @@ export class SessionTasks {
           ([, task]) => task.toolUseId === toolUseId && task.taskType === "local_bash",
         )?.[0],
     );
-    // A fast command can end before its result: then its terminal exits with it.
+    // A fast command can end before its result: then its terminal exits with
+    // it, and the result shows what the command wrote.
     const runningTerminal =
       command && this.started.has(command.taskId) ? command.toolCallId : undefined;
     // The output that a foreground command's terminal showed as it ran is
@@ -514,13 +571,29 @@ export class SessionTasks {
       const taskId =
         (TASK_TOOLS.has(toolUse.name) ? structuredTaskId : undefined) ??
         [...this.started].find(([, task]) => task.toolUseId === toolCallId)?.[0];
-      const task = taskId === undefined ? undefined : this.level.get(taskId);
-      if (!task || task.taskType === "local_agent") continue;
-      // Claude Code reports a Monitor's task as `local_bash`, like a shell
-      // command's. A command is its display terminal; the call of a tool that
-      // starts a task is the entity of that task, so it is kept.
-      if (task.taskType === "local_bash" && !TASK_TOOLS.has(toolUse.name)) continue;
-      this.toolCalls.set(taskId!, {
+      if (taskId === undefined) continue;
+      const task = this.level.get(taskId);
+      // A call outside TASK_TOOLS finds its task only through `this.started`.
+      // When task_started gave the task's type, a call that is not its task's
+      // entity ends with its result. Otherwise `levelChanged` ends it once a
+      // level gives the type.
+      if (!keepsTaskCall(task?.taskType ?? this.started.get(taskId)?.taskType)) continue;
+      if (!task) {
+        // A task that already ended ends its call with the result: no later
+        // level can name it. Any other task can join the level after this
+        // result, so keep the call unleveled until `levelChanged` names it.
+        if (this.endedTasks.has(taskId)) continue;
+        this.toolCalls.set(taskId, {
+          toolCallId,
+          output,
+          toolUse: { name: toolUse.name, input: toolUse.input },
+          paused: false,
+          unleveled: true,
+        });
+        runningToolCalls.add(toolCallId);
+        continue;
+      }
+      this.toolCalls.set(taskId, {
         toolCallId,
         output,
         toolUse: { name: toolUse.name, input: toolUse.input },
@@ -530,17 +603,16 @@ export class SessionTasks {
     }
 
     // The helpers are typed for the SDK's notification; they only rewrite a tool call update.
-    type Notification = Parameters<typeof withRunningTerminal>[0];
+    type Notification = Parameters<typeof withRunningToolCall>[0];
     output.toolResults(
       message,
       (notification) =>
         withRunningToolCall(
-          withRunningTerminal(
-            withStreamedTerminal(notification as Notification, streamed),
-            runningTerminal,
-          ),
+          withStreamedTerminal(notification as Notification, streamed),
           runningToolCalls,
         ) as AcpSessionNotification,
+      (toolCallId) => toolCallId === runningTerminal,
+      this.outputFiles,
     );
     // A workflow can report progress before its launch call returns: it
     // goes on the call after the result's own updates.
@@ -551,10 +623,7 @@ export class SessionTasks {
     }
     // After the result's own updates: the output replaces their placeholder.
     if (command && runningTerminal) {
-      this.followOutput(
-        command.taskId,
-        typeof command.outputFilePath === "string" ? command.outputFilePath : undefined,
-      );
+      this.followOutput(command.taskId, command.outputFilePath);
     }
     this.publish();
   }
@@ -564,20 +633,66 @@ export class SessionTasks {
   /** Reads the subagents that the history `messages` launched, for its replay. */
   loadReplay(messages: SessionMessage[]): Promise<SubagentReplay | undefined> {
     return SubagentReplay.load(this.host, messages, {
-      working: (sessionId) => this.children.get(sessionId)?.working === true,
-      configuration: (sessionId) =>
-        this.hasChild(sessionId) ? this.configs.published(sessionId) : undefined,
+      live: {
+        working: (sessionId) => this.children.get(sessionId)?.working === true,
+        configuration: (sessionId) =>
+          this.hasChild(sessionId) ? this.configs.published(sessionId) : undefined,
+      },
     });
   }
 
-  /** Whether a subagent task runs, announced or not, in the foreground or the background. */
-  hasLiveSubagents(): boolean {
+  /** Whether a subagent still runs, including in the background. */
+  hasLiveAgents(): boolean {
     return this.agents.size > 0;
   }
 
-  /** Whether `sessionId` is an announced child session of this root. */
-  hasChild(sessionId: string): boolean {
+  /** Whether a child awaits permission or an elicitation response. */
+  hasOpenRequests(): boolean {
+    return this.agentRequests.size > 0;
+  }
+
+  /** Whether a child, terminal, tool task, or child request remains. */
+  hasLiveWork(): boolean {
+    return (
+      this.hasLiveAgents() ||
+      this.terminals.size > 0 ||
+      this.toolCalls.size > 0 ||
+      this.hasOpenRequests()
+    );
+  }
+
+  /** Whether a root tool can progress independently of the waiting requests and delegated work. */
+  foregroundToolsCanProgress(waiting: ReadonlySet<string>): boolean {
+    const excluded = this.backgroundCalls(this.host.sessionId);
+    for (const [toolCallId, child] of this.childByToolUse) {
+      if (child.parentSessionId === this.host.sessionId) excluded.add(toolCallId);
+    }
+    for (const agentId of this.agents.keys()) {
+      const toolCallId = this.started.get(agentId)?.toolUseId;
+      if (toolCallId) excluded.add(toolCallId);
+    }
+    return this.rootOutput.hasProgressingTool(waiting, excluded);
+  }
+
+  /**
+   * Whether `sessionId` is a child session that this root announced in its
+   * current conversation. A child that only a replay announced, or one from
+   * before a conversation reset, is not: the client still knows those (see
+   * `AnnouncedChildren`).
+   */
+  private hasChild(sessionId: string): boolean {
     return this.children.get(sessionId)?.announced === true;
+  }
+
+  /**
+   * The child session of the subagent `agentId`, whose stream reports the
+   * subagent's tool calls: the one that this root announced in its current
+   * conversation (see {@link hasChild}), under the agent's id. Undefined for
+   * an agent without one: its `task_started` has not come, which an agent
+   * inside a workflow never gets, or its child is not announced.
+   */
+  childSession(agentId: string): string | undefined {
+    return this.hasChild(agentId) ? agentId : undefined;
   }
 
   /**
@@ -771,8 +886,8 @@ export class SessionTasks {
   /**
    * Stops the listed terminal or tool call of `sessionId` (`terminal/cancel`
    * and `tool_call/cancel`). It ends when Claude Code reports its task
-   * stopped. Returns false when the session does not list it, also when it
-   * ended while Claude Code tried to stop it.
+   * stopped. Returns false when the session does not list it or its command
+   * ended, also while Claude Code tried to stop it.
    */
   async cancelItem(
     sessionId: string,
@@ -790,6 +905,50 @@ export class SessionTasks {
   }
 
   /**
+   * For a resume of the active session that replays: the announcement and
+   * the `replay_complete` of each current child that the replay did not
+   * announce (`replayed`), parents first. The stored history has no launch of
+   * such a child: a forked skill's, whose metadata names no call, or a
+   * subagent that Claude launched after the history was written. Its replay
+   * is empty, so its `replay_complete` follows its announcement at once.
+   *
+   * A child is current when it works, when its parent lists it, or when the
+   * replay holds something its session sent (`held`), such as the end of a
+   * run that ended while the history was read. v2 asks for a child's
+   * announcement again on every resume, before any other update of its
+   * session, and for a `replay_complete` on every child that is announced
+   * before the response. The caller sends these after the root's
+   * `replay_complete`, where an announcement is current, and before what the
+   * replay held.
+   */
+  unreplayedChildren(
+    replayed: (sessionId: string) => boolean,
+    held: ReadonlySet<string>,
+  ): v2.UpdateSessionNotification[] {
+    const lists = this.lists();
+    return this.parentsFirst()
+      .filter(
+        (child) =>
+          !replayed(child.sessionId) &&
+          (held.has(child.sessionId) || this.worksOrListed(child, lists)),
+      )
+      .flatMap((child) => [
+        { sessionId: child.parentSessionId, update: this.announcement(child) },
+        { sessionId: child.sessionId, update: REPLAY_COMPLETE },
+      ]);
+  }
+
+  /** Whether `child` works, or its parent's `background` list (of `lists`) names it. */
+  private worksOrListed(child: Child, lists: Map<string, BackgroundItem[]>): boolean {
+    return (
+      child.working ||
+      (lists.get(child.parentSessionId) ?? []).some(
+        (item) => item.type === "subagent" && item.sessionId === child.sessionId,
+      )
+    );
+  }
+
+  /**
    * The current state of the session's work, for a resume of the active
    * session: each subagent that a session lists, or that works in its
    * foreground, with its labels and state (also on its own stream), and the
@@ -804,10 +963,7 @@ export class SessionTasks {
     const visit = (sessionId: string) => {
       const listed = lists.get(sessionId) ?? [];
       const children = this.parentsFirst().filter(
-        (child) =>
-          child.parentSessionId === sessionId &&
-          (child.working ||
-            listed.some((item) => item.type === "subagent" && item.sessionId === child.sessionId)),
+        (child) => child.parentSessionId === sessionId && this.worksOrListed(child, lists),
       );
       for (const child of children) {
         const state = stateObject(this.childState(child), undefined);
@@ -871,20 +1027,34 @@ export class SessionTasks {
   }
 
   /**
+   * The root's turn ends: a run whose end still waited for its messages ends
+   * before the root's idle, since the turn waited on it. Such a turn ended
+   * without a result, as one that a cancel stopped can.
+   */
+  turnClosed(): void {
+    this.releaseHeldEnds();
+  }
+
+  /**
    * Claude Code's query ended: its tasks ended with its process. Terminals
    * exit and background tool calls are cancelled; a child that worked ends
-   * `error`, as the root's work does.
+   * `error`, as the root's work does, or `cancelled` when the client's
+   * `session/rewind` ended the query. Nothing is reported for `undefined`:
+   * the session closes.
    */
-  queryEnded(error: { code: number; message: string } | undefined): void {
+  queryEnded(end: { code: number; message: string } | "cancelled" | undefined): void {
     this.stopForeground();
+    this.releaseHeldEnds();
     for (const [taskId, terminal] of this.terminals) {
       terminal.tail?.stop();
-      if (error) this.exitTerminal(taskId);
+      if (end) this.exitTerminal(taskId);
     }
-    if (!error) return;
+    if (!end) return;
     for (const [taskId] of this.toolCalls) this.endToolCall(taskId, "stopped");
+    const outcome: IdleOutcome =
+      end === "cancelled" ? { stopReason: "cancelled" } : { stopReason: "error", error: end };
     for (const child of this.children.values()) {
-      if (child.announced && child.working) this.endRun(child, { stopReason: "error", error });
+      if (child.announced && child.working) this.endRun(child, outcome);
     }
     this.level = new Map();
     this.publish();
@@ -904,6 +1074,7 @@ export class SessionTasks {
    * its state.
    */
   conversationReset(): void {
+    this.releaseHeldEnds();
     for (const child of [...this.parentsFirst()].reverse()) {
       if (!child.working) continue;
       child.working = false;
@@ -953,6 +1124,7 @@ export class SessionTasks {
         state: this.host.rootState(),
       }),
     );
+    this.host.foregroundRequestsChanged();
   }
 
   // --- Task events ----------------------------------------------------------------
@@ -988,7 +1160,7 @@ export class SessionTasks {
     } else if (toolUseId !== undefined && this.senderByToolUse.has(toolUseId)) {
       // A SendMessage call resumed an agent that this process does not know,
       // such as one from before a restart.
-      this.restoring = this.restore(message.task_id, prompt, toolUseId);
+      this.handling = this.restore(message.task_id, prompt, toolUseId);
       return;
     } else {
       // A child's parent is the subagent that launched it. One Claude Code
@@ -1007,9 +1179,11 @@ export class SessionTasks {
       if (toolUseId !== undefined) {
         this.pendingByLaunch.delete(toolUseId);
         this.childByToolUse.set(toolUseId, child);
-        // The launch call names the parent. Without one, it is the parent task.
-        const launch = this.launches.get(toolUseId);
-        if (launch) this.announce(child, launch.output.sessionId);
+        // The call that launched it names the parent: an Agent or Task call,
+        // else a call that a session's stream mapped, such as the Skill call
+        // of a forked skill. Without a call, it is the parent task.
+        const parent = this.launches.get(toolUseId)?.output.sessionId ?? this.callerOf(toolUseId);
+        if (parent !== undefined) this.announce(child, parent);
       } else {
         // No session update may carry a session id before its announcement.
         const parent = message.parent_task_id ?? this.host.sessionId;
@@ -1035,13 +1209,16 @@ export class SessionTasks {
       this.host.foregroundRequestsChanged();
       this.publish();
     }
+    // A command's terminal ends with the `task_notification` that follows, as
+    // only that names the output file of a Monitor.
+    if (this.terminals.has(taskId)) return;
     switch (patch.status) {
       case "completed":
       case "failed":
-        this.taskEnded(taskId, patch.status, patch.error);
+        this.endReported(taskId, patch.status, patch.error);
         return;
       case "killed":
-        this.taskEnded(taskId, "stopped");
+        this.endReported(taskId, "stopped");
         return;
       case "paused":
       case "running":
@@ -1077,7 +1254,11 @@ export class SessionTasks {
     ) {
       return;
     }
-    this.taskEnded(message.task_id, message.status);
+    if (toolUseId !== undefined) this.outputFiles.set(toolUseId, message.output_file);
+    if (!(this.terminals.get(message.task_id)?.tail instanceof BackgroundOutputTail)) {
+      this.followOutput(message.task_id, message.output_file);
+    }
+    this.endReported(message.task_id, message.status);
   }
 
   /**
@@ -1108,22 +1289,32 @@ export class SessionTasks {
   }
 
   /**
+   * A task event reports the end of the task `taskId`. The token usage of a
+   * subagent's model calls goes out before its end, and on the root when the
+   * subagent is not announced.
+   */
+  private endReported(taskId: string, status: EndStatus, error?: string): void {
+    if (!this.agents.has(taskId)) return this.taskEnded(taskId, status, error);
+    this.handling = this.host.tokenUsage.subagentCalls(taskId, status).then((updates) => {
+      const sessionId = this.childSession(taskId) ?? this.host.sessionId;
+      for (const update of updates) this.host.send({ sessionId, update });
+      this.taskEnded(taskId, status, error);
+    });
+  }
+
+  /**
    * The task `taskId` ended. Claude Code can report one end twice (a
    * terminal `task_updated` and a `task_notification`), so a second is a
    * no-op, unless it gives the error text of a failure that the first lacked.
    */
-  private taskEnded(
-    taskId: string,
-    status: "completed" | "failed" | "stopped",
-    error?: string,
-  ): void {
+  private taskEnded(taskId: string, status: EndStatus, error?: string): void {
     const child = this.children.get(taskId);
+    const foreground = this.agents.get(taskId)?.background === false;
     if (this.agents.delete(taskId)) this.host.foregroundRequestsChanged();
     if (child && !child.announced) {
       this.withdrawChild(child);
     } else if (child) {
-      this.endRun(
-        child,
+      const outcome: IdleOutcome =
         status === "completed"
           ? { stopReason: "end_turn" }
           : status === "stopped"
@@ -1133,8 +1324,28 @@ export class SessionTasks {
                 ...(error
                   ? { error: { code: RequestError.internalError().code, message: error } }
                   : {}),
-              },
-      );
+              };
+      const held = this.heldEnds.get(taskId);
+      if (held) {
+        // A second report of an end that waits can give the text of its failure.
+        if (
+          held.stopReason === "error" &&
+          !held.error &&
+          outcome.stopReason === "error" &&
+          outcome.error
+        ) {
+          this.heldEnds.set(taskId, outcome);
+        }
+      } else if (
+        child.working &&
+        endWaitsForMessages({ launched: child.launchToolUseId !== undefined, foreground })
+      ) {
+        // The run of a child whose messages Claude Code holds until after
+        // its end ends once they came (see `releaseHeldEnds`).
+        this.heldEnds.set(taskId, outcome);
+      } else {
+        this.endRun(child, outcome);
+      }
     }
     // A foreground command's output is read no more: a tool call that gets no
     // result, such as one of a reply that Claude Code took back, would
@@ -1142,6 +1353,7 @@ export class SessionTasks {
     const commandToolCall = this.started.get(taskId)?.toolUseId;
     if (commandToolCall !== undefined) this.foreground.get(commandToolCall)?.stop();
     this.started.delete(taskId);
+    this.endedTasks.add(taskId);
     const terminal = this.terminals.get(taskId);
     if (terminal && !terminal.ending) {
       terminal.ending = true;
@@ -1157,8 +1369,9 @@ export class SessionTasks {
   }
 
   /**
-   * Claude Code's live background task set changed. Terminals and tool calls
-   * whose tasks it no longer holds ended, without saying how.
+   * Claude Code's live background task set changed. Calls whose task it now
+   * names are added to the list, and terminals and tool calls whose tasks it no
+   * longer holds ended, without saying how.
    */
   private levelChanged(
     tasks: Array<{
@@ -1169,6 +1382,7 @@ export class SessionTasks {
       ambient?: boolean;
     }>,
   ): void {
+    const previous = this.level;
     this.level = new Map(
       tasks.map((task) => [
         task.task_id,
@@ -1181,10 +1395,28 @@ export class SessionTasks {
         },
       ]),
     );
+    // A task that left the live set ended, also when no task event said so: a
+    // call whose task leaves the level before its result must not be kept.
+    for (const taskId of previous.keys()) {
+      if (!this.level.has(taskId)) this.endedTasks.add(taskId);
+    }
     for (const [taskId, terminal] of this.terminals) {
       if (this.level.get(taskId)?.ambient === false) terminal.leveled = true;
     }
+    // A call whose task joined the level after its result is part of that task
+    // again: it stays in progress (or paused, as a task update already set it)
+    // and the next list names it. When the task is not the call's, the call ends
+    // completed, as its result reported it.
+    for (const [taskId, call] of this.toolCalls) {
+      if (!call.unleveled) continue;
+      const task = this.level.get(taskId);
+      if (!task) continue;
+      call.unleveled = false;
+      if (!keepsTaskCall(task.taskType)) this.endToolCall(taskId, "completed");
+    }
     for (const taskId of [...this.terminals.keys(), ...this.toolCalls.keys()]) {
+      // A kept call waits for a later level that names its task.
+      if (this.toolCalls.get(taskId)?.unleveled) continue;
       if (!this.level.has(taskId)) this.taskEnded(taskId, "completed");
     }
     this.publish();
@@ -1198,6 +1430,8 @@ export class SessionTasks {
     launchToolUseId: string | undefined,
     task: Child["task"],
   ): Child {
+    const pending =
+      launchToolUseId !== undefined ? (this.pendingByLaunch.get(launchToolUseId) ?? []) : [];
     const child: Child = {
       sessionId,
       parentSessionId: this.host.sessionId,
@@ -1205,8 +1439,8 @@ export class SessionTasks {
       task,
       announced: false,
       awaitedParent: undefined,
-      pending:
-        launchToolUseId !== undefined ? (this.pendingByLaunch.get(launchToolUseId) ?? []) : [],
+      pending,
+      heard: pending.length > 0,
       title: undefined,
       description: undefined,
       working: true,
@@ -1251,7 +1485,7 @@ export class SessionTasks {
       this.host.logger.error(`Subagent ${agentId}: reading its history failed`, error);
       return [];
     });
-    // The session handles no message while the history is read (see `restored`).
+    // The session handles no message while the history is read (see `handled`).
     if (this.closed || this.children.has(agentId) || lineage.at(-1)?.agentId !== agentId) {
       this.host.foregroundRequestsChanged();
       return;
@@ -1287,15 +1521,49 @@ export class SessionTasks {
     this.host.foregroundRequestsChanged();
   }
 
+  /** The session whose stream mapped the tool call `toolCallId`, if one did. */
+  private callerOf(toolCallId: string): string | undefined {
+    if (this.rootOutput.holds(toolCallId)) return this.host.sessionId;
+    for (const child of this.children.values()) {
+      if (child.output?.holds(toolCallId)) return child.sessionId;
+    }
+    return undefined;
+  }
+
+  /**
+   * Ends the runs whose ends waited for their messages (see {@link taskEnded}),
+   * when `message` ends their wait (see `endsMessageWait`). Without a
+   * message, all of them: the root's turn or the query ended, or the
+   * conversation was reset.
+   */
+  private releaseHeldEnds(message?: SDKMessage): void {
+    if (this.heldEnds.size === 0) return;
+    for (const [agentId, outcome] of [...this.heldEnds]) {
+      const child = this.children.get(agentId);
+      if (!endsMessageWait(message, child?.heard === true)) continue;
+      this.heldEnds.delete(agentId);
+      if (child) this.endRun(child, outcome);
+      this.publish();
+    }
+  }
+
   /**
    * A message of a subagent, by its `parent_tool_use_id`: it goes to the
-   * child's stream, or waits for the child's announcement. A message of an
-   * agent that no known call launched is the root's.
+   * child's stream, or waits for the child's announcement. One whose
+   * `parent_tool_use_id` is no Agent or Task call goes by its `agent_id`: a
+   * forked skill that the user typed sends `forked-command-<skill>` for every
+   * run of the skill. A message of an agent that neither names is the root's.
    */
   private childMessage(message: SDKMessage & { parent_tool_use_id: string | null }): boolean {
     const launchId = message.parent_tool_use_id;
     if (launchId === null) return false;
-    const child = this.childByToolUse.get(launchId);
+    const agentId = (message as { agent_id?: unknown }).agent_id;
+    const child =
+      this.childByToolUse.get(launchId) ??
+      (typeof agentId === "string" && !this.launches.has(launchId)
+        ? this.children.get(agentId)
+        : undefined);
+    if (child) child.heard = true;
     if (child?.announced) {
       this.deliver(child, message);
       return true;
@@ -1331,9 +1599,9 @@ export class SessionTasks {
         // user]", which the child's session does not show.
         const content = message.message.content;
         if (Array.isArray(content) && content.some((block) => block.type === "tool_result")) {
-          // The session handles its next message after the restore (see `restored`).
+          // The session handles its next message after the restore (see `handled`).
           const restoring = this.restoreResumed(output, message);
-          if (restoring) this.restoring = restoring.then(() => this.toolResults(output, message));
+          if (restoring) this.handling = restoring.then(() => this.toolResults(output, message));
           else this.toolResults(output, message);
         }
         return;
@@ -1358,7 +1626,14 @@ export class SessionTasks {
       update: { sessionUpdate: "state_update", ...state } as v2.SessionUpdate,
     });
     const prompt = child.task.prompt ?? identity?.prompt;
-    if (prompt) this.sendPrompt(child, prompt, child.launchToolUseId, parentSessionId, true);
+    // The prompt replaces an Agent or Task call in the parent's transcript.
+    // Another call that launched the child, such as a Skill call, stays
+    // shown there, so the prompt is the child's incoming message only.
+    const replacesCall =
+      child.launchToolUseId !== undefined && this.launches.has(child.launchToolUseId);
+    if (prompt) {
+      this.sendPrompt(child, prompt, child.launchToolUseId, parentSessionId, replacesCall);
+    }
     // What its hooks reported before, after the prompt.
     this.publishConfiguration(child, undefined);
     const pending = child.pending;
@@ -1398,7 +1673,7 @@ export class SessionTasks {
       this.host.translator,
       (update) => this.host.send({ sessionId: child.sessionId, update }),
       this.host.logger,
-      true,
+      { subagent: true, taskState: childTaskState(this.rootOutput.taskState) },
     );
     output.route = (notification) => this.route(output, notification, child);
     child.output = output;
@@ -1464,9 +1739,11 @@ export class SessionTasks {
   /**
    * `notification`, an update that the client is shown on the session
    * `shownOn`, with a `session` reference when it is of a TaskStop or
-   * SendMessage call that names an announced child by its agent id, or of a
+   * SendMessage call that names an announced child by its agent id, of a
    * SendMessage call that resumed one and stays shown (see
-   * {@link requestShows}), as on v1 (`NativeSubagentRuntime.withTarget`).
+   * {@link requestShows}), or of the call that launched one and is no Agent
+   * or Task call, such as the Skill call of a forked skill, as on v1
+   * (`NativeSubagentRuntime.withTarget`).
    */
   private withTarget(
     notification: AcpSessionNotification,
@@ -1510,7 +1787,6 @@ export class SessionTasks {
         toolUseId: update.toolCallId,
         output,
         identity: undefined,
-        background: false,
         initial: undefined,
         ended: false,
       };
@@ -1522,9 +1798,9 @@ export class SessionTasks {
   /**
    * An update of an Agent or Task call. Its child, if it started, is
    * announced at the call's first update. The call goes out only once it
-   * ends without an announced child, except a background launch that
-   * completed: its child starts after it. A foreground child's answer, the
-   * completed result, is its reply to the parent.
+   * ends without an announced child. A foreground child's answer, the
+   * completed result, is its reply to the parent. The result of a background
+   * launch is no answer (see `NativeSubagentRuntime.routeRfdLaunch`).
    */
   private launchUpdate(
     launch: Launch,
@@ -1537,9 +1813,6 @@ export class SessionTasks {
     if (update.sessionUpdate === "tool_call") launch.initial ??= notification;
     const identity = subagentIdentity(update.rawInput);
     if (identity) launch.identity = mergeSubagentIdentity(launch.identity, identity);
-    if ((update.rawInput as { run_in_background?: unknown } | null)?.run_in_background === true) {
-      launch.background = true;
-    }
     const child = this.childByToolUse.get(launch.toolUseId);
     if (child && !child.announced) this.announce(child, launch.output.sessionId);
     if (!FINAL_STATUSES.has(update.status) || launch.ended) return [];
@@ -1548,7 +1821,7 @@ export class SessionTasks {
       // A run that handed back its report has none in its result.
       if (
         update.status !== "completed" ||
-        launch.background ||
+        this.agents.get(child.sessionId)?.background ||
         child.handedBack.has(launch.toolUseId)
       ) {
         return [];
@@ -1558,7 +1831,6 @@ export class SessionTasks {
     }
     // No child came, or it ended unexposed: its messages are dropped with it.
     this.pendingByLaunch.delete(launch.toolUseId);
-    if (launch.background && update.status === "completed") return [];
     return [unexposedControlFallback(launch.initial, notification, launch.output.sessionId)];
   }
 
@@ -1625,17 +1897,47 @@ export class SessionTasks {
     if (update.status !== "completed" || !handback.message) {
       return [unexposedControlFallback(handback.initial, notification, child.sessionId)];
     }
-    if (handback.delegationId !== undefined) child.handedBack.add(handback.delegationId);
-    const [outgoing, incoming] = linkedSessionMessages(
+    this.publishHandback(
+      child,
+      handback.delegationId ?? update.toolCallId,
+      handback.message,
       update.toolCallId,
+    );
+    return [];
+  }
+
+  /** A launch result carries the report when Claude Code sends no child stream. */
+  private handbackResult(
+    output: SessionOutput,
+    message: SDKUserMessage,
+    results: ToolResultBlock[],
+  ): void {
+    if (results.length !== 1 || results[0]!.is_error) return;
+    const text = handbackReportText(message.tool_use_result);
+    if (text === undefined) return;
+    const launchId = results[0]!.tool_use_id;
+    const child = this.childByToolUse.get(launchId);
+    if (!child || child.handedBack.has(launchId)) return;
+    if (!child.announced) this.announce(child, output.sessionId);
+    this.publishHandback(child, launchId, text, `${launchId}:handback`);
+  }
+
+  private publishHandback(
+    child: Child,
+    delegationId: string,
+    text: string,
+    messageId: string,
+  ): void {
+    child.handedBack.add(delegationId);
+    const [outgoing, incoming] = linkedSessionMessages(
+      messageId,
       child.sessionId,
       child.parentSessionId,
-      handback.message,
+      text,
     );
-    // Sent here, in order: an output routes each update once the ones before it went out.
+    // Sent in order: each output routes its updates after the preceding ones.
     child.output!.emitV1([outgoing!]);
     this.outputOf(child.parentSessionId)?.emitV1([incoming!]);
-    return [];
   }
 
   /**
@@ -1751,22 +2053,20 @@ export class SessionTasks {
 
   /**
    * Rewrites a replayed update of `sessionId`'s background work as the live
-   * tool result was (see `toolResult`): a running command's result keeps its
-   * terminal running, and a running task's tool call stays `in_progress`.
+   * tool result was (see `toolResult`): a running task's tool call stays
+   * `in_progress`. The replayed result of a running command shows the
+   * placeholder again, so its output goes out again after the replay.
    */
   replayedBackground(
     sessionId: string,
   ): (notification: AcpSessionNotification) => AcpSessionNotification {
-    const terminals = [...this.terminals.values()]
-      .filter((terminal) => terminal.output.sessionId === sessionId)
-      .map((terminal) => terminal.toolCallId);
+    for (const terminal of this.terminals.values()) {
+      if (terminal.output.sessionId === sessionId) terminal.tail?.restart();
+    }
     const toolCalls = this.backgroundCalls(sessionId);
-    type Notification = Parameters<typeof withRunningTerminal>[0];
+    type Notification = Parameters<typeof withRunningToolCall>[0];
     return (notification) =>
-      withRunningToolCall(
-        terminals.reduce(withRunningTerminal, notification as Notification),
-        toolCalls,
-      ) as AcpSessionNotification;
+      withRunningToolCall(notification as Notification, toolCalls) as AcpSessionNotification;
   }
 
   private childState(child: Child): ChildState {
@@ -1987,9 +2287,12 @@ export class SessionTasks {
    * The `background` list of each session, from Claude Code's live background
    * tasks: its background terminals, tool calls and other tasks, and its
    * children that work in the background or have background work of their
-   * own. Claude Code marks its housekeeping `ambient`, which is left out,
-   * except a task that a tool call started. A task that a tool call started
-   * is part of that call until the call returns, and is not listed.
+   * own. A child that foreground work waits for is not listed, also when it
+   * has background work of its own: `session/cancel` stops it, and a listed
+   * item goes on after a cancel. Claude Code marks its housekeeping
+   * `ambient`, which is left out, except a task that a tool call started. A
+   * task that a tool call started is part of that call until the call
+   * returns, and is not listed.
    */
   private lists(): Map<string, BackgroundItem[]> {
     const lists = new Map<string, BackgroundItem[]>([[this.host.sessionId, []]]);
@@ -2028,7 +2331,8 @@ export class SessionTasks {
     for (const child of [...children].reverse()) {
       const task = this.level.get(child.sessionId);
       const inBackground = child.working && task !== undefined && !task.ambient;
-      if (inBackground || (lists.get(child.sessionId)?.length ?? 0) > 0) {
+      const waitedFor = child.working && this.agents.get(child.sessionId)?.background === false;
+      if (inBackground || (!waitedFor && (lists.get(child.sessionId)?.length ?? 0) > 0)) {
         lists.get(child.parentSessionId)?.push({ type: "subagent", sessionId: child.sessionId });
       }
     }
@@ -2053,9 +2357,9 @@ export class SessionTasks {
       // A command without a terminal yet is one that foreground work waits on.
       // A subagent is listed as its session.
       if (task.taskType === "local_bash" || task.taskType === "local_agent") continue;
-      // A task joins the level before its `task_started`, and before the tool
-      // call that starts it returns. Until both, the task is unknown or part
-      // of that tool call.
+      // A task usually joins the level before its `task_started` and the tool
+      // call that starts it returns, but not always: a call that arrived before
+      // its task joined the level is kept unleveled (see `toolResults`).
       const started = this.started.get(taskId);
       if (!started || (started.toolUseId && !this.returned.has(started.toolUseId))) continue;
       const parent = task.parentTaskId ? this.children.get(task.parentTaskId) : undefined;
@@ -2066,7 +2370,11 @@ export class SessionTasks {
     }
   }
 
-  /** The task of the terminal or tool call `target` that `sessionId` lists. */
+  /**
+   * The task of the terminal or tool call `target` that `sessionId` lists.
+   * None for a terminal whose command ended: it is listed until the rest of
+   * its output went out, and there is nothing left to stop.
+   */
   private listedTask(
     sessionId: string,
     target: { terminalId: string } | { toolCallId: string },
@@ -2075,7 +2383,7 @@ export class SessionTasks {
     const listed = this.lists().get(sessionId) ?? [];
     return "terminalId" in target
       ? listed.some((item) => item.type === "terminal" && item.terminalId === target.terminalId)
-        ? [...this.terminals].find(([, t]) => t.toolCallId === target.terminalId)?.[0]
+        ? [...this.terminals].find(([, t]) => t.toolCallId === target.terminalId && !t.ending)?.[0]
         : undefined
       : listed.some((item) => item.type === "tool_call" && item.toolCallId === target.toolCallId)
         ? [...this.toolCalls].find(([, t]) => t.toolCallId === target.toolCallId)?.[0]
@@ -2113,14 +2421,21 @@ export class SessionTasks {
     this.foreground.clear();
   }
 
+  /**
+   * Reads the output of the background command `taskId` into its terminal
+   * until its task ends, from its file once Claude Code named that.
+   */
   private followOutput(taskId: string, outputFilePath: string | undefined): void {
     const terminal = this.terminals.get(taskId);
-    if (!terminal || !outputFilePath || !this.host.reportsBackground) return;
-    terminal.tail = new BackgroundOutputTail(outputFilePath, async (output) =>
+    if (!terminal || !this.host.reportsBackground) return;
+    const publish = async (output: BackgroundOutput) =>
       terminal.output.emitV1([
         terminalOutput(terminal.output.sessionId, terminal.toolCallId, output),
-      ]),
-    );
+      ]);
+    const read = this.host.taskOutput();
+    terminal.tail?.stop();
+    if (outputFilePath) terminal.tail = new BackgroundOutputTail(outputFilePath, publish);
+    else if (read) terminal.tail = new TaskOutputPoll(() => read(taskId), publish, true);
   }
 
   private exitTerminal(taskId: string): void {

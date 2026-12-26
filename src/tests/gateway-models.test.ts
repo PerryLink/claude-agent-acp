@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ModelInfo, Query } from "@anthropic-ai/claude-agent-sdk";
+import type { ModelInfo, Query, Settings } from "@anthropic-ai/claude-agent-sdk";
 import {
   bedrockRegionPrefix,
   GatewayListingError,
@@ -27,13 +27,13 @@ describe("listGatewayModels", () => {
     const fetchMock = vi.fn(async () => jsonResponse({ data: [{ id: "claude-sonnet-5" }] }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const ids = await listGatewayModels(
+    const listing = await listGatewayModels(
       "https://gateway.example/anthropic/",
       { Authorization: "Bearer real", "X-Route": "a" },
       logger,
     );
 
-    expect(ids).toEqual(["claude-sonnet-5"]);
+    expect(listing).toEqual({ models: [{ id: "claude-sonnet-5" }] });
     const [url, init] = fetchMock.mock.calls[0] as unknown as [URL, { headers: Headers }];
     expect(url.toString()).toBe("https://gateway.example/anthropic/v1/models?limit=1000");
     const headers = init.headers;
@@ -62,11 +62,59 @@ describe("listGatewayModels", () => {
       .mockResolvedValueOnce(jsonResponse({ data: [{ id: "c" }], has_more: false, last_id: "c" }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const ids = await listGatewayModels("https://gateway.example", {}, logger);
+    const listing = await listGatewayModels("https://gateway.example", {}, logger);
 
-    expect(ids).toEqual(["a", "b", "c"]);
+    expect(listing?.models.map((model) => model.id)).toEqual(["a", "b", "c"]);
     expect((fetchMock.mock.calls[1][0] as URL).searchParams.get("after_id")).toBe("b");
   });
+
+  it("keeps the display_name and the x_air field of each model, the x_air field of the body, and the model list revision header", async () => {
+    const xAir = { v: 1, key: "opus", behavesAs: "claude-opus-5-5" };
+    const listXAir = { v: 1 };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                { id: "a", display_name: "Opus", x_air: xAir },
+                { id: "b", display_name: " ", x_air: "malformed" },
+                { id: "c", display_name: 5 },
+              ],
+              has_more: false,
+              x_air: listXAir,
+            }),
+            { headers: { "X-Air-Model-List-Revision": "7" } },
+          ),
+      ),
+    );
+
+    await expect(listGatewayModels("https://gateway.example", {}, logger)).resolves.toEqual({
+      models: [{ id: "a", displayName: "Opus", xAir }, { id: "b", xAir: "malformed" }, { id: "c" }],
+      xAir: listXAir,
+      modelListRevision: 7,
+    });
+  });
+
+  it.each(["", "seven", "1.5"])(
+    "reads no model list revision from the header value %j",
+    async (header) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [{ id: "a" }] }), {
+              headers: { "X-Air-Model-List-Revision": header },
+            }),
+        ),
+      );
+
+      await expect(listGatewayModels("https://gateway.example", {}, logger)).resolves.toEqual({
+        models: [{ id: "a" }],
+      });
+    },
+  );
 
   it.each([
     ["a 5xx status", async () => jsonResponse({ error: "unavailable" }, 503)],
@@ -88,7 +136,7 @@ describe("listGatewayModels", () => {
 });
 
 describe("gateways without a listing", () => {
-  it.each([400, 404, 405, 429])("returns undefined for a %s answer", async (status) => {
+  it.each([400, 401, 403, 404, 405, 429])("returns undefined for a %s answer", async (status) => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response("no", { status })),
@@ -96,40 +144,6 @@ describe("gateways without a listing", () => {
 
     await expect(listGatewayModels("https://gateway.example", {}, logger)).resolves.toBe(undefined);
     await expect(listBedrockModels("https://gateway.example", {}, logger)).resolves.toBe(undefined);
-  });
-});
-
-describe("an expired or rejected gateway token", () => {
-  it("surfaces a 401 answer instead of treating it as no listing", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("nope", { status: 401 })),
-    );
-
-    await expect(listGatewayModels("https://gateway.example", {}, logger)).rejects.toThrow(
-      "Model listing GET /v1/models returned 401: the gateway rejected the token",
-    );
-    await expect(listBedrockModels("https://gateway.example", {}, logger)).rejects.toThrow(
-      "Model listing GET /foundation-models returned 401: the gateway rejected the token",
-    );
-  });
-});
-
-describe("a credential allowed to serve but not to list", () => {
-  it.each([
-    ["anthropic", listGatewayModels, "/v1/models"],
-    ["bedrock", listBedrockModels, "/foundation-models"],
-  ])("keeps the 4xx fallback when a 403 denies the %s listing", async (_protocol, list, path) => {
-    logger.log.mockClear();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("forbidden", { status: 403 })),
-    );
-
-    await expect(list("https://gateway.example", {}, logger)).resolves.toBe(undefined);
-    expect(logger.log).toHaveBeenCalledWith(
-      `[providers/set] Model listing GET ${path} returned 403: the gateway forbids listing, models are not narrowed; the credential may still allow inference`,
-    );
   });
 });
 
@@ -389,12 +403,13 @@ describe("getAvailableModels under a gateway listing", () => {
     isResumedSession: boolean,
     resumedModelHint?: string,
     narrowedByGateway = true,
+    settings: Settings = {},
   ) {
     return getAvailableModels(
       { setModel } as unknown as Query,
       LISTED,
       SDK_MODELS,
-      { getSettings: () => ({}) },
+      { getSettings: () => settings },
       { log: vi.fn(), error: vi.fn() },
       isResumedSession,
       "gateway-test",
@@ -410,6 +425,15 @@ describe("getAvailableModels under a gateway listing", () => {
 
     expect(state.currentModelId).toBe("sonnet");
     expect(setModel).toHaveBeenCalledWith("sonnet");
+  });
+
+  it("prefers the `model` setting when a resumed session has to switch", async () => {
+    const setModel = vi.fn();
+
+    const state = await available(setModel, true, "claude-opus-5", true, { model: "haiku" });
+
+    expect(state.currentModelId).toBe("haiku");
+    expect(setModel).toHaveBeenCalledWith("haiku");
   });
 
   it("switches a resumed session without a transcript off the dropped default", async () => {

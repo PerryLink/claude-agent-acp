@@ -8,14 +8,13 @@ import { toAcpNotifications, ToolUseCache } from "../../sdk-to-acp.js";
 import { ClientCapabilities as ToolCallCapabilities } from "../../tool-calls/client-capabilities.js";
 import {
   backgroundedBashToolCall,
-  withRunningTerminal,
   streamedTerminals,
   withStreamedTerminal,
 } from "../../tool-calls/background.js";
 import { foregroundBashTerminal } from "../../v1/background-work.js";
 import { ChangedMetaFilter } from "../../v1/tool-calls/changed-meta-filter.js";
 import { ToolCallFieldTracker } from "../../tool-calls/field-tracker.js";
-import { AcpToolCallRenderer, mcpToolName } from "../../tool-calls/renderer.js";
+import { AcpToolCallRenderer } from "../../tool-calls/renderer.js";
 import { changedTaskPlanEntries, createTaskHook, type TaskState } from "../../tools.js";
 
 const logger = { log: () => {}, error: () => {} };
@@ -391,9 +390,29 @@ describe("the ACP tool call contract", () => {
     });
 
     it("keeps the fenced error result for a client that is not AIR", () => {
-      const { updates } = report({}, "Monitor", {}, { content: "Denied", is_error: true });
-      expect(updates[0]).toMatchObject({ status: "failed", content: text("```\nDenied\n```") });
+      const error = "Invalid Markdown:\n```js\nx\n```\nTry again.";
+      const { updates } = report({}, "Monitor", {}, { content: error, is_error: true });
+      expect(updates[0]).toMatchObject({
+        status: "failed",
+        content: text("````\n" + error + "\n````"),
+      });
     });
+  });
+
+  it.each([
+    ["Monitor", { command: "tail -f app.log", description: "errors" }, "tail -f app.log"],
+    ["Monitor", { ws: { url: "ws://localhost" }, description: "events" }, "events"],
+    [
+      "ScheduleWakeup",
+      { delaySeconds: 270, reason: "check the build", prompt: "<<autonomous-loop-dynamic>>" },
+      "Wake up in 270s: check the build",
+    ],
+    ["ScheduleWakeup", { stop: true }, "Stop the scheduled wakeups"],
+    ["CronCreate", { cron: "7 * * * *", prompt: "check it" }, 'Schedule "7 * * * *": check it'],
+    ["CronDelete", { id: "48ed3dc4" }, "Delete schedule 48ed3dc4"],
+    ["CronCreate", {}, "CronCreate"],
+  ])("titles a %s call with %j", (name, input, title) => {
+    expect(report({}, name, input).call.title).toBe(title);
   });
 
   describe("ExitPlanMode", () => {
@@ -680,22 +699,20 @@ describe("tool call reports outside the tool_use stream", () => {
   });
 });
 
-describe("mcpToolName", () => {
-  /** Splits at the first separator after the prefix; the tool keeps any later separator. */
+describe("MCP tool names", () => {
   it.each([
-    ["mcp__docs__search", { server: "docs", tool: "search" }],
     [
-      "mcp__plugin_documents_docs__doc_export",
-      { server: "plugin_documents_docs", tool: "doc_export" },
+      "mcp__plugin_documents_docs__doc_export__v2",
+      { server: "plugin_documents_docs", tool: "doc_export__v2" },
     ],
-    ["mcp__srv__a__b", { server: "srv", tool: "a__b" }],
-  ])("parses %s", (name, expected) => {
-    expect(mcpToolName(name)).toEqual(expected);
-  });
-
-  /** Names that are not a complete mcp__server__tool name give no result. */
-  it.each(["mcp__x", "mcp____tool", "mcp__srv__", "Bash"])("rejects %s", (name) => {
-    expect(mcpToolName(name)).toBeUndefined();
+    ["mcp__x", undefined],
+    ["mcp____tool", undefined],
+    ["mcp__srv__", undefined],
+    ["custom__tool", undefined],
+  ] as const)("formats only complete MCP names: %s", (name, mcp) => {
+    const { call } = report(terminalAir, name, {});
+    expect(call.title).toBe(mcp ? `${mcp.server}: ${mcp.tool}` : name);
+    expect(call._meta.jetbrains?.air?.mcp).toEqual(mcp);
   });
 });
 
@@ -827,31 +844,6 @@ describe("background Bash", () => {
 
   it("sends no marker to a client without the asyncTasks capability", () => {
     expect(backgroundedBashToolCall(completed, new Set(["t"]), false)).toBe(completed);
-  });
-
-  const exit = { terminal_id: "t", exit_code: null, signal: null };
-
-  it("keeps the terminal of a command in the background running", () => {
-    const withExit = {
-      ...completed,
-      update: {
-        ...completed.update,
-        _meta: { claudeCode: { toolName: "Bash" }, terminal_exit: exit },
-      },
-    };
-    expect(withRunningTerminal(withExit, "t")).toEqual({
-      ...completed,
-      update: { ...completed.update, _meta: { claudeCode: { toolName: "Bash" } } },
-    });
-    expect(withRunningTerminal(withExit, "other")).toBe(withExit);
-  });
-
-  it("leaves out a `_meta` that held only the terminal's exit, which v2 would store as empty", () => {
-    const onlyExit = {
-      ...completed,
-      update: { ...completed.update, _meta: { terminal_exit: exit } },
-    };
-    expect(withRunningTerminal(onlyExit, "t")).toEqual(completed);
   });
 
   describe("the result of a command whose terminal showed output as the command ran", () => {

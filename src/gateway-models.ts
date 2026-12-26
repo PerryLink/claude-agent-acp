@@ -6,8 +6,9 @@
  * gateway, `GET /foundation-models` (Bedrock `ListFoundationModels`) for a
  * `bedrock` one. The adapter lists them once when the provider is set, and the
  * model picker then offers only the SDK models the gateway listed (see
- * `narrowToGatewayModels` in `session-model.ts`). A listing that fails fails
- * `providers/set` with a {@link GatewayListingError}.
+ * `narrowToGatewayModels` in `session-model.ts`). An AIR proxy listing also
+ * carries the model list of the route (see `model-list.ts`). A listing that
+ * fails fails `providers/set` with a {@link GatewayListingError}.
  */
 
 const LISTING_TIMEOUT_MS = 10_000;
@@ -35,32 +36,55 @@ const BEDROCK_REGION_PREFIXES = ["us", "eu", "apac", "jp", "au", "us-gov", "glob
 
 type ListingLogger = { log: (...args: any[]) => void; error: (...args: any[]) => void };
 
-type ListingPage = { ids: string[]; nextQuery?: Record<string, string> };
+/** The id of the `main` provider of `providers/list` and `providers/set`. */
+export const PROVIDER_ID = "main";
+
+/** The header of a proxy listing that gives the revision of the model list it renders. */
+const MODEL_LIST_REVISION_HEADER = "x-air-model-list-revision";
+
+type ListingPage<T> = { items: T[]; nextQuery?: Record<string, string> };
 
 /**
- * A gateway listing that failed: a network error, a 401 answer, a status other
- * than 2xx or 4xx, a body that is not the expected listing, or the 10 s
- * timeout. The message names the request path and the reason, never a header
- * value.
+ * One entry of a `/v1/models` listing: its id, its `display_name` when it is
+ * a non-empty string, and its `x_air` field as listed, unchecked.
+ */
+export type ListedModel = { id: string; displayName?: string; xAir?: unknown };
+
+/**
+ * An `anthropic` gateway listing. `xAir` is the `x_air` field of the body of
+ * the last page, as listed, unchecked. `modelListRevision` is the
+ * `X-Air-Model-List-Revision` header of the last page, when it is an integer.
+ */
+export type GatewayListing = {
+  models: ListedModel[];
+  xAir?: unknown;
+  modelListRevision?: number;
+};
+
+/**
+ * A gateway listing that failed: a network error, a status other than 2xx or
+ * 4xx, a body that is not the expected listing, or the 10 s timeout. The
+ * message names the request path and the reason, never a header value.
  */
 export class GatewayListingError extends Error {
   override name = "GatewayListingError";
 }
 
 /**
- * Lists the model ids an `anthropic` gateway at `baseUrl` serves, following
- * `has_more` / `last_id` pagination. Returns `undefined` when the gateway
- * answers a 4xx other than 401 — including a 403 that forbids listing but not
- * inference — so nothing is narrowed. Throws a {@link GatewayListingError} when
- * the listing fails or the gateway rejects the token (401). Header values are
- * never logged.
+ * Lists the models an `anthropic` gateway at `baseUrl` serves, following
+ * `has_more` / `last_id` pagination. Each model has its id, its
+ * `display_name` and its `x_air` field. The listing also keeps the `x_air`
+ * field of the body. `modelListOf` (`model-list.ts`) reads them. Returns `undefined`
+ * when the gateway answers 4xx: it has no listing, and nothing is narrowed.
+ * Throws a {@link GatewayListingError} when the listing fails. Header values
+ * are never logged.
  */
 export async function listGatewayModels(
   baseUrl: string,
   providerHeaders: Record<string, string>,
   logger: ListingLogger,
-): Promise<string[] | undefined> {
-  return listPages(
+): Promise<GatewayListing | undefined> {
+  const listing = await listPages(
     `${baseUrl.replace(/\/+$/, "")}/v1/models`,
     { limit: ANTHROPIC_PAGE_LIMIT },
     listingHeaders(providerHeaders, { "anthropic-version": ANTHROPIC_VERSION }),
@@ -69,7 +93,7 @@ export async function listGatewayModels(
       const page = body as { data?: unknown; has_more?: unknown; last_id?: unknown };
       if (!Array.isArray(page.data)) return undefined;
       return {
-        ids: stringField(page.data, "id"),
+        items: listedModels(page.data),
         nextQuery:
           page.has_more === true && typeof page.last_id === "string"
             ? { limit: ANTHROPIC_PAGE_LIMIT, after_id: page.last_id }
@@ -77,6 +101,15 @@ export async function listGatewayModels(
       };
     },
   );
+  if (!listing) return undefined;
+  const header = listing.headers?.get(MODEL_LIST_REVISION_HEADER)?.trim();
+  const revision = header ? Number(header) : Number.NaN;
+  const lastPage = listing.lastPage as Record<string, unknown>;
+  return {
+    models: listing.items,
+    ...("x_air" in lastPage ? { xAir: lastPage.x_air } : {}),
+    ...(Number.isSafeInteger(revision) ? { modelListRevision: revision } : {}),
+  };
 }
 
 /**
@@ -91,7 +124,7 @@ export async function listBedrockModels(
   providerHeaders: Record<string, string>,
   logger: ListingLogger,
 ): Promise<string[] | undefined> {
-  const ids = await listPages(
+  const listing = await listPages(
     `${baseUrl.replace(/\/+$/, "")}/foundation-models`,
     {},
     listingHeaders(providerHeaders, {}),
@@ -99,10 +132,10 @@ export async function listBedrockModels(
     (body) => {
       const page = body as { modelSummaries?: unknown };
       if (!Array.isArray(page.modelSummaries)) return undefined;
-      return { ids: stringField(page.modelSummaries, "modelId") };
+      return { items: stringField(page.modelSummaries, "modelId") };
     },
   );
-  return ids?.filter((id) => id.includes("anthropic."));
+  return listing?.items.filter((id) => id.includes("anthropic."));
 }
 
 /** The cross-region prefix of a Bedrock model id or ARN, if it has one. */
@@ -163,21 +196,35 @@ function stringField(entries: unknown[], field: string): string[] {
   });
 }
 
+function listedModels(entries: unknown[]): ListedModel[] {
+  return entries.flatMap((entry) => {
+    const record = entry as Record<string, unknown> | null;
+    const id = record?.id;
+    if (typeof id !== "string" || id.trim() === "") return [];
+    const displayName = record?.display_name;
+    return [
+      {
+        id,
+        ...(typeof displayName === "string" && displayName.trim() !== "" ? { displayName } : {}),
+        ...(record && "x_air" in record ? { xAir: record.x_air } : {}),
+      },
+    ];
+  });
+}
+
 /**
  * Reads `endpoint` page by page; `parse` returns `undefined` for a body it does
- * not understand. A 401 answer means the gateway rejected or expired the token
- * and is surfaced as a {@link GatewayListingError}; any other 4xx answer means
- * the gateway serves no listing the adapter can use (a 403 only establishes
- * that listing is forbidden, which says nothing about inference): the result is
- * `undefined`, and nothing is narrowed.
+ * not understand. A 4xx answer on any page means the gateway has no listing:
+ * the result is `undefined`, and nothing is narrowed. `lastPage` is the parsed
+ * body of the last page, and `headers` are its headers.
  */
-async function listPages(
+async function listPages<T>(
   endpoint: string,
   firstQuery: Record<string, string>,
   headers: Headers,
   logger: ListingLogger,
-  parse: (body: unknown) => ListingPage | undefined,
-): Promise<string[] | undefined> {
+  parse: (body: unknown) => ListingPage<T> | undefined,
+): Promise<{ items: T[]; lastPage: object; headers?: Headers } | undefined> {
   const { pathname: path, username, password } = new URL(endpoint);
   const failure = (reason: string): GatewayListingError => {
     const error = new GatewayListingError(`Model listing GET ${path} ${reason}`);
@@ -187,7 +234,9 @@ async function listPages(
   // fetch refuses such a URL and repeats it, credentials included, in its error.
   if (username || password) throw failure("cannot be sent: the base URL carries credentials");
   const signal = AbortSignal.timeout(LISTING_TIMEOUT_MS);
-  const ids: string[] = [];
+  const items: T[] = [];
+  let responseHeaders: Headers | undefined;
+  let lastPage: object = {};
   let query: Record<string, string> | undefined = firstQuery;
   for (let page = 0; page < MAX_LISTING_PAGES && query; page++) {
     const url = new URL(endpoint);
@@ -200,36 +249,30 @@ async function listPages(
     } catch (error) {
       throw failure(`failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    if (response.status === 401) {
-      // The token also carries inference, so an expired or rejected one is not
-      // just a gateway without a listing: fail `providers/set` instead of
-      // offering models the gateway refuses to serve.
-      throw failure(`returned ${response.status}: the gateway rejected the token`);
-    }
     if (response.status >= 400 && response.status < 500) {
-      // A 403 only says listing is forbidden: the credential can still carry
-      // inference, which Bedrock authorizes apart from ListFoundationModels.
-      // Fall back like any other 4xx instead of blocking the switch.
-      const reason =
-        response.status === 403
-          ? "the gateway forbids listing, models are not narrowed; the credential may still allow inference"
-          : "the gateway has no listing, models are not narrowed";
       logger.log(
-        `[providers/set] Model listing GET ${path} returned ${response.status}: ${reason}`,
+        `[providers/set] Model listing GET ${path} returned ${response.status}: the gateway has no listing, models are not narrowed`,
       );
       return undefined;
     }
     if (!response.ok) {
       throw failure(`returned ${response.status}: ${body.slice(0, MAX_LOGGED_BODY_CHARS)}`);
     }
-    let parsed: ListingPage | undefined;
+    let json: unknown;
+    let parsed: ListingPage<T> | undefined;
     try {
-      parsed = parse(JSON.parse(body));
+      json = JSON.parse(body);
+      parsed = parse(json);
     } catch {
       parsed = undefined;
     }
-    if (!parsed) throw failure("returned an unexpected body");
-    ids.push(...parsed.ids);
+    // `parse` accepts only an object body.
+    if (!parsed || typeof json !== "object" || json === null) {
+      throw failure("returned an unexpected body");
+    }
+    items.push(...parsed.items);
+    lastPage = json;
+    responseHeaders = response.headers;
     query = parsed.nextQuery;
   }
   if (query) {
@@ -237,5 +280,5 @@ async function listPages(
       `[providers/set] Model listing GET ${path} still had more pages after ${MAX_LISTING_PAGES}; using what was read`,
     );
   }
-  return ids;
+  return { items, lastPage, headers: responseHeaders };
 }

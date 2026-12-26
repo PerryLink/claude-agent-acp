@@ -33,14 +33,14 @@ import {
   cacheResultContextWindow,
   immediateContextWindow,
   providerCacheKeyFor,
-  readContextWindow,
+  readContextUsage,
 } from "../context-window.js";
 import { IdleCompaction } from "../idle-compaction.js";
 import type { UnservedMcpServer } from "../mcp-servers.js";
 import { PromptSuggestions, type PromptSuggestionForms } from "../prompt-suggestions.js";
 import {
   informationalNotice,
-  mcpServerStartupNotice,
+  mcpServerStartupNotices,
   normalizeNoticeText,
   noticeUpdate,
   splitNoticeText,
@@ -48,16 +48,19 @@ import {
 import {
   DEFAULT_CONTEXT_WINDOW,
   getMatchingModelUsage,
+  snapshotAfterDelta,
   snapshotFromUsage,
   totalTokens,
   ZERO_USAGE,
   type UsageSnapshot,
 } from "../session-usage.js";
-import { SessionTitles, type TitledSession } from "../session-titles.js";
+import { SessionTitles, titleChangedTo, type TitledSession } from "../session-titles.js";
 import type { RetitledSession } from "../session-index/rename.js";
 import type { SettingsManager } from "../settings.js";
+import { cumulativeUsage } from "../token-usage.js";
 import { createTaskHook } from "../tools.js";
 import type { SessionOutput } from "./stream.js";
+import type { SessionTasks } from "./tasks.js";
 
 type UsageUpdate = Extract<AcpSessionNotification["update"], { sessionUpdate: "usage_update" }>;
 
@@ -77,15 +80,13 @@ export interface ReportsHost {
   compact(): Promise<void>;
   /** The session as titles read it, the same object each time; undefined until it starts and once it ends. */
   titledSession(): TitledSession | undefined;
+  clientTitle(title: string): string;
 }
 
 /** What the session's query was started with (see {@link SessionReports.configure}). */
 export interface ReportsSetup {
   /** The session's live Claude Code settings, disposed with the reports. */
-  settings: Pick<
-    SettingsManager,
-    "getCompactionSettings" | "getShowClearContextOnPlanAccept" | "dispose"
-  >;
+  settings: Pick<SettingsManager, "getCompactionSettings" | "dispose">;
   /** The client's `settings` option, which the query got as `--settings`. */
   configuredSettings: Settings | undefined;
   /** The query's environment. */
@@ -116,7 +117,6 @@ export class SessionReports {
   private readonly compaction: ContextCompactionLifecycle;
   private idleCompaction: IdleCompaction | undefined;
   private settings: ReportsSetup["settings"] | undefined;
-  private configuredSettings: Settings | undefined;
   private clientMcpServers = new Set<string>();
   private unservedMcpServers: readonly UnservedMcpServer[] = [];
   private mcpOAuth = false;
@@ -130,6 +130,8 @@ export class SessionReports {
   private lastModel: string | null = null;
   /** A `rate_limit_event` that came before the turn had usage to report it with. */
   private pendingRateLimit: unknown = null;
+  /** The last result's `usage_update` carried `_claude/origin`, so the client holds it. */
+  private originReported = false;
   /** The normalized texts of the turn's notices (see {@link repeats}). */
   private noticeTexts: string[] = [];
 
@@ -154,6 +156,7 @@ export class SessionReports {
       {
         client: { sessionUpdate: async (notification) => host.emit([notification]) },
         logger: host.logger,
+        clientTitle: (title) => host.clientTitle(title),
         get sessions() {
           const session = host.titledSession();
           return session ? { [host.sessionId]: session } : {};
@@ -178,7 +181,6 @@ export class SessionReports {
     this.unservedMcpServers = setup.unservedMcpServers;
     this.mcpOAuth = setup.mcpOAuth;
     this.settings = setup.settings;
-    this.configuredSettings = setup.configuredSettings;
     this.query = setup.query;
     // From the same env the query got.
     this.providerCacheKey = providerCacheKeyFor(setup.env);
@@ -361,28 +363,6 @@ export class SessionReports {
     this.sendSuggestions(this.suggestions?.clear());
   }
 
-  /** Sends the usage of an empty context, as a fresh context for an approved plan starts. */
-  emptyContext(): void {
-    this.host.emit([
-      {
-        sessionId: this.host.sessionId,
-        update: { sessionUpdate: "usage_update", used: 0, size: this.contextWindow },
-      },
-    ]);
-  }
-
-  /** Claude Code's `showClearContextOnPlanAccept` for this session's query;
-   *  false before {@link configure}. */
-  showClearContextOnPlanAccept(): boolean {
-    return this.settings?.getShowClearContextOnPlanAccept(this.configuredSettings) ?? false;
-  }
-
-  /** The share of the context window in use, in percent, once a request reported it. */
-  contextUsedPercent(): number | undefined {
-    if (this.contextUsed === undefined || this.contextWindow <= 0) return undefined;
-    return Math.max(0, Math.min(100, Math.round((this.contextUsed / this.contextWindow) * 100)));
-  }
-
   dispose(): void {
     this.disposed = true;
     this.idleCompaction?.dispose();
@@ -417,17 +397,7 @@ export class SessionReports {
         this.idleCompaction?.noteRequest(event.message.usage, event.message.id || undefined);
       }
     } else if (event.type === "message_delta") {
-      const usage = event.usage;
-      const prev: Readonly<UsageSnapshot> = this.lastUsage ?? ZERO_USAGE;
-      // The delta's counters are cumulative; the nullable ones keep the
-      // previous value when the delta leaves them out.
-      this.lastUsage = {
-        input_tokens: usage.input_tokens ?? prev.input_tokens,
-        output_tokens: usage.output_tokens,
-        cache_read_input_tokens: usage.cache_read_input_tokens ?? prev.cache_read_input_tokens,
-        cache_creation_input_tokens:
-          usage.cache_creation_input_tokens ?? prev.cache_creation_input_tokens,
-      };
+      this.lastUsage = snapshotAfterDelta(this.lastUsage ?? ZERO_USAGE, event.usage);
     } else {
       return;
     }
@@ -452,7 +422,7 @@ export class SessionReports {
   }
 
   /**
-   * A result: its cost, and the model's context window. The idle's quota is
+   * A result: the session's cost and tokens, and the model's context window. The idle's quota is
    * `outcome.ts`'s. The CLI predicts the next prompt right after it.
    */
   result(message: SDKResultMessage): void {
@@ -467,18 +437,25 @@ export class SessionReports {
       cacheResultContextWindow(this.providerCacheKey, matching.key, this.lastModel, window);
     }
     if (this.lastTotal === null) return;
+    // `_meta` on a v2 `usage_update` patches what the client stores, key by
+    // key. `null` removes the origin that an earlier result left, such as
+    // `{ kind: "task-notification" }`, when this result has none.
+    const origin = message.origin ?? (this.originReported ? null : undefined);
+    this.originReported = message.origin != null;
     this.sendUsage({
       sessionUpdate: "usage_update",
       used: this.lastTotal,
       size: this.contextWindow,
       cost: { amount: message.total_cost_usd, currency: "USD" },
-      ...(message.origin ? { _meta: { "_claude/origin": message.origin } } : {}),
+      cumulativeUsage: cumulativeUsage(message.modelUsage),
+      ...(origin !== undefined ? { _meta: { "_claude/origin": origin } } : {}),
     });
   }
 
   /**
    * The messages that only report: Claude Code's notices, compaction states,
-   * rate limits and predicted prompts. Returns whether `message` was one.
+   * rate limits, predicted prompts and session names. Returns whether
+   * `message` was one.
    */
   handle(message: SDKMessage): boolean {
     switch (message.type) {
@@ -492,6 +469,10 @@ export class SessionReports {
       case "rate_limit_event":
         this.idleCompaction?.noteRateLimit(message.rate_limit_info);
         // Sent before the turn's first usage: it goes out with that usage.
+        // TODO: once v2 is stable, send it at once without `used` and `size`
+        // and drop `pendingRateLimit`. Both are patch fields since schema
+        // v2.0.0-beta.6, but clients on an earlier beta reject an update
+        // without them.
         if (this.lastTotal === null) {
           this.pendingRateLimit = message.rate_limit_info;
         } else {
@@ -559,8 +540,17 @@ export class SessionReports {
         this.noticeTexts.push(normalizeNoticeText(message.content));
         return true;
       }
-      default:
-        return false;
+      default: {
+        const title = titleChangedTo(message);
+        if (title === undefined) return false;
+        this.titles.onCliTitleChanged(title).catch((error) => {
+          this.host.logger.error(
+            `Session ${this.host.sessionId}: failed to update the title`,
+            error,
+          );
+        });
+        return true;
+      }
     }
   }
 
@@ -568,51 +558,61 @@ export class SessionReports {
    * The window of model `id` without IPC: one learned from a result of this
    * or another session on the same backend, else the default. The default is
    * then replaced by what Claude Code reports in the background
-   * (`readContextWindow`), until a result reports the window.
+   * (`readContextUsage`), until a result reports the window.
    */
   private seedContextWindow(id: string, info: ModelInfo | undefined): void {
     this.modelId = id;
     const seeded = immediateContextWindow(this.providerCacheKey, id, info);
     this.contextWindow = seeded.size;
     this.contextWindowAuthoritative = seeded.authoritative;
-    const query = this.query;
-    if (seeded.authoritative || !query) return;
-    const current = () => !this.disposed && this.modelId === id;
-    // A synchronous throw must not fail the caller either.
-    Promise.resolve()
-      .then(() => readContextWindow(query))
-      .then(
-        (window) => {
-          if (!current() || this.contextWindowAuthoritative || window === undefined) return;
-          this.contextWindow = window;
-          this.contextWindowAuthoritative = true;
-        },
-        (error: unknown) => {
-          if (current()) {
-            this.host.logger.error(
-              `Session ${this.host.sessionId}: failed to read the context window`,
-              error,
-            );
-          }
-        },
-      );
+    if (!seeded.authoritative) void this.refreshContextUsage();
   }
 
   /**
-   * A notice for each client MCP server that did not start, once per server:
-   * the ones that `servers`, the list of `system/init`, has as not started,
-   * and the ones the query started without.
+   * Replaces a default context window with the one that Claude Code reports
+   * (`readContextUsage`). With `atTurnBoundary`, it also sends the reported
+   * usage, unless a turn is open by then: that turn sends its own.
+   */
+  async refreshContextUsage(atTurnBoundary?: () => boolean): Promise<void> {
+    const { query, modelId } = this;
+    if (!query) return;
+    const current = () => !this.disposed && this.modelId === modelId;
+    try {
+      const { totalTokens, rawMaxTokens } = await readContextUsage(query);
+      if (!current()) return;
+      if (!this.contextWindowAuthoritative && rawMaxTokens > 0) {
+        this.contextWindow = rawMaxTokens;
+        this.contextWindowAuthoritative = true;
+      }
+      if (!atTurnBoundary?.()) return;
+      this.sendUsage({
+        sessionUpdate: "usage_update",
+        used: totalTokens,
+        size: this.contextWindow,
+      });
+    } catch (error) {
+      if (current()) {
+        this.host.logger.error(
+          `Session ${this.host.sessionId}: failed to refresh the context usage`,
+          error,
+        );
+      }
+    }
+  }
+
+  /**
+   * The notices of the client MCP servers that did not start, once per server
+   * (see `mcpServerStartupNotices`): the ones that `servers`, the list of
+   * `system/init`, has as not started, and the ones the query started without.
    */
   private mcpStartupFailures(servers: Array<{ name: string; status: string }> | undefined): void {
     const notStarted = [
       ...this.unservedMcpServers,
       ...(servers ?? []).filter((server) => this.clientMcpServers.has(server.name)),
     ];
-    for (const server of notStarted) {
-      if (this.reportedMcpServers.has(server.name)) continue;
-      const notice = mcpServerStartupNotice(server, this.mcpOAuth);
-      if (!notice) continue;
-      this.reportedMcpServers.add(server.name);
+    const unreported = notStarted.filter((server) => !this.reportedMcpServers.has(server.name));
+    for (const { servers, notice } of mcpServerStartupNotices(unreported, this.mcpOAuth)) {
+      for (const name of servers) this.reportedMcpServers.add(name);
       this.host.emit([{ sessionId: this.host.sessionId, update: noticeUpdate(notice) }]);
     }
   }
@@ -626,6 +626,8 @@ export class SessionReports {
   /**
    * Sends a `usage_update` with the model the usage belongs to and any
    * pending rate limit in `_meta`, as ACP's usage_update has no field for them.
+   * A v2 client keeps each `_meta` key until an update replaces or removes it,
+   * so `_claude/model` and `_claude/rateLimit` are the last ones reported.
    */
   private sendUsage(update: UsageUpdate): void {
     let meta: Record<string, unknown> = { ...(update._meta ?? {}) };
@@ -646,15 +648,18 @@ export class SessionReports {
 /**
  * The hooks that feed the reports: the PostCompact summary of the root
  * conversation's compaction (a subagent's own is not the session's), and
- * the TaskCreated and TaskCompleted changes of the session's Task* plan.
+ * the TaskCreated and TaskCompleted changes of the session's Task* plan
+ * (a subagent's own tasks are its child session's).
  */
 export function reportHooks(session: {
   readonly reports: SessionReports;
   readonly output: SessionOutput;
+  readonly tasks: Pick<SessionTasks, "childSession">;
 }): NonNullable<Options["hooks"]> {
   const taskHook = createTaskHook({
     taskState: session.output.taskState,
-    onChange: async () => session.output.taskPlanChanged(),
+    onChange: () => session.output.taskPlanChanged(),
+    childSession: (agentId) => session.tasks.childSession(agentId),
   });
   return {
     PostCompact: [

@@ -48,7 +48,7 @@ import {
 // The set is matched by name because `AgentInfo` does not say where an agent
 // comes from. `getContextUsage().agents` lists only the agents that are not
 // built in, but session setup does not wait for that request (see
-// `readContextWindow`).
+// `readContextUsage`).
 //
 // Claude Code does not list two of them in every session: `web-fetch` only
 // where its staged rollout or `CLAUDE_CODE_WEB_FETCH_AGENT=1` turns it on, and
@@ -117,6 +117,9 @@ export type ConfigOptionPresentation = {
   /** Replace ambiguous `default` rows with concrete values and advertise the
    *  SDK/adapter recommendation as `_meta.jetbrains.air.recommendedValue`. */
   useRecommendedValue: boolean;
+  /** The client is AIR: each `model` option entry names its model's effort
+   *  levels at `_meta.jetbrains.air.reasoningEfforts`. */
+  airClient?: boolean;
 };
 
 /**
@@ -165,7 +168,12 @@ export function buildConfigOptions(
   // there is no model option at all.
   if (models.availableModels.length > 0) {
     options.push(
-      buildModelConfigOption(models, modelInfos, presentation?.useRecommendedValue === true),
+      buildModelConfigOption(
+        models,
+        modelInfos,
+        presentation?.useRecommendedValue === true,
+        presentation?.airClient === true,
+      ),
     );
   }
   const effort = buildEffortConfigOption(
